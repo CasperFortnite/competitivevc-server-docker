@@ -689,6 +689,11 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
     SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (u == INVALID_SOCKET || l == INVALID_SOCKET) return fail("Could not create network sockets.", u, l);
+    {   // video arrives in bursts and is sent on to every viewer: room for them avoids lost pieces
+        int big = 4 * 1024 * 1024;
+        setsockopt(u, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&big), sizeof(big));
+        setsockopt(u, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&big), sizeof(big));
+    }
 
 #ifdef _WIN32
     // Windows quirk: without this, a client vanishing makes recvfrom() fail
