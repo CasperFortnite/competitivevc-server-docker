@@ -26,7 +26,7 @@ public:
         // What the client reports about itself (never an address): shown in the server window
         int pingMs = -1;
         std::string version, audio;   // client version, sound system and buffer size
-        int quality = 1;              // voice quality 0 normal, 1 high, 2 max
+        int quality = 1;              // voice quality 0 normal, 1 high, 2 max, 3-6 ultra/studio/extreme/insane
         bool udpOk = false;           // audio packets are arriving
         bool video = false;           // receiving video
         long long secondsOnline = 0;

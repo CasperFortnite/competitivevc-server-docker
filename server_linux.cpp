@@ -119,11 +119,11 @@ std::string statusText(RelayServer& server) {
     std::string t = "Competitive VC server " TVC_VERSION " - " + std::to_string(clients.size()) + " of " +
                     std::to_string(server.maxUsers()) + " connected" +
                     (server.locked() ? " (locked)" : "") + "\n";
-    static const char* q[] = {"Normal (32 kbit/s)", "High (48 kbit/s)", "Max (64 kbit/s)"};
+    static const char* q[] = {"Normal (32 kbit/s)", "High (48 kbit/s)", "Max (64 kbit/s)", "Ultra (96 kbit/s)", "Studio (128 kbit/s)", "Extreme (192 kbit/s)", "Insane (256 kbit/s)"};
     for (const auto& c : clients) {
         t += "\n" + c.name + (c.admin ? "  [admin]" : "") + (c.forceMuted ? "  [muted by admin]" : "") + "\n";
         t += "    Online: " + duration(c.secondsOnline) + "     Ping: " + (c.pingMs >= 0 ? std::to_string(c.pingMs) + " ms" : "?") + "\n";
-        t += "    Version: " + (c.version.empty() ? std::string("?") : c.version) + "     Voice quality: " + q[c.quality < 0 || c.quality > 2 ? 1 : c.quality] + "\n";
+        t += "    Version: " + (c.version.empty() ? std::string("?") : c.version) + "     Voice quality: " + q[c.quality < 0 || c.quality > 6 ? 1 : c.quality] + "\n";
         t += "    Sound: " + (c.audio.empty() ? std::string("?") : c.audio) + "\n";
         t += std::string("    Audio connection: ") + (c.udpOk ? "working" : "not yet (UDP port blocked?)") + "     Video: " + (c.video ? "receiving" : "off") + "\n";
         t += "    ID: " + c.userId.substr(0, 8) + "\n";

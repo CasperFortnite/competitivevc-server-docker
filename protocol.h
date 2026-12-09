@@ -45,7 +45,7 @@
 constexpr int kSampleRate   = 48000;
 constexpr int kChannels     = 1;
 constexpr int kFrameSize    = 960;   // samples per frame = 20 ms at 48 kHz
-constexpr int kMaxOpusBytes = 400;   // max encoded bytes per frame
+constexpr int kMaxOpusBytes = 800;   // max encoded bytes per frame (room for the highest voice quality step, 256 kbit/s)
 
 // Network
 constexpr uint16_t kDefaultPort = 40000;
