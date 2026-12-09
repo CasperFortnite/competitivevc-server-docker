@@ -1,0 +1,993 @@
+// Competitive VC - relay server engine. See server_core.h.
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#endif
+#include "netcompat.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+#ifndef _WIN32
+#include <csignal>
+#endif
+
+#include "crypto.h"
+#include "textutil.h"
+#include "protocol.h"
+#include "server_core.h"
+
+#ifdef _WIN32
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#endif
+
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+constexpr int kMaxClients = 32;
+constexpr int kMaxConnections = 64;
+constexpr int kMaxFailures = 5;   // wrong passwords from one address before it is locked out for 10 minutes
+
+uint64_t randomToken() {
+    uint64_t t = 0;
+    do {
+        tvccrypto::randomBytes(reinterpret_cast<uint8_t*>(&t), sizeof(t));
+    } while (t == 0);
+    return t;
+}
+
+bool sendAll(SOCKET s, const std::string& data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        int n = send(s, data.data() + off, static_cast<int>(data.size() - off), 0);
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+bool sendLine(SOCKET s, const std::string& line) { return sendAll(s, line + "\n"); }
+
+bool readLine(SOCKET s, std::string& buf, std::string& line) {
+    for (;;) {
+        size_t nl = buf.find('\n');
+        if (nl != std::string::npos) {
+            line = buf.substr(0, nl);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            buf.erase(0, nl + 1);
+            return true;
+        }
+        if (buf.size() > 4096) return false;
+        char tmp[512];
+        int n = recv(s, tmp, sizeof(tmp), 0);
+        if (n <= 0) return false;   // closed, timed out, or error
+        buf.append(tmp, static_cast<size_t>(n));
+    }
+}
+
+struct Client {
+    uint32_t id = 0;
+    uint64_t token = 0;      // session key used in UDP packets
+    std::string name;
+    std::string discordId;   // the user's identity id (the field keeps its old name: it is what clients key volume/mute on)
+    std::string avatar;      // hash of the profile picture ("" = none)
+    std::string pic;         // the picture itself (a small JPEG/PNG)
+    bool admin = false;
+    int selfState = 0;       // what the user did themselves: bit 0 = mic muted, bit 1 = deafened (shown as a badge)
+    bool forceMuted = false; // an admin muted this user for everybody: their audio is not forwarded
+    SOCKET tcp = INVALID_SOCKET;
+    int ping = -1;           // round trip reported by the client, ms (-1 = unknown)
+    std::string info;        // "version|audio system|voice quality" reported by the client (display only)
+    in_addr ip{};            // address the join came from; UDP must come from the same one
+    sockaddr_in udp{};
+    bool hasUdp = false;
+    bool wantsVideo = false;   // sent "VID 1": forward camera video to this client
+    Clock::time_point joined = Clock::now();
+    std::shared_ptr<tvccrypto::SecureStream> chan;   // the encrypted control connection
+
+    bool send(const std::string& line) { return chan && chan->sendMessage(tcp, line); }
+};
+
+std::string presenceLine(const Client& c) {
+    int flags = (c.admin ? 1 : 0) | (c.forceMuted ? 2 : 0) | ((c.selfState & 1) ? 4 : 0) | ((c.selfState & 2) ? 8 : 0);
+    return "P\t" + std::to_string(c.id) + "\t" + c.name + "\t" + c.discordId + "\t" + c.avatar + "\t" + std::to_string(c.ping) +
+           "\t" + std::to_string(flags);
+}
+
+bool sameSecret(const std::string& a, const std::string& b) {
+    unsigned diff = a.size() == b.size() ? 0 : 1;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    return diff == 0;
+}
+
+// "1.2.3" < "1.10.0": compares the numbers part by part
+bool versionLess(const std::string& a, const std::string& b) {
+    auto next = [](const std::string& s, size_t& pos) -> long {
+        long v = 0;
+        while (pos < s.size() && s[pos] != '.') { if (s[pos] >= '0' && s[pos] <= '9') v = v * 10 + (s[pos] - '0'); ++pos; }
+        if (pos < s.size()) ++pos;
+        return v;
+    };
+    size_t pa = 0, pb = 0;
+    for (int i = 0; i < 4; ++i) {
+        long x = next(a, pa), y = next(b, pb);
+        if (x != y) return x < y;
+    }
+    return false;
+}
+
+// Addresses are never shown, logged or saved as text: a ban keeps only a salted hash of the address
+// (the salt is secret and stays in the server settings), enough to recognise the same address again.
+tvccrypto::Bytes g_ipSalt;
+std::string ipText(in_addr a) {
+    tvccrypto::Bytes in = g_ipSalt;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&a);
+    in.insert(in.end(), p, p + 4);
+    tvccrypto::Bytes h = tvccrypto::sha256(in.data(), in.size());
+    return h.size() == 32 ? tvccrypto::toHex(h.data(), 12) : std::string();
+}
+
+std::string fromHexString(const std::string& hex, size_t maxBytes) {
+    tvccrypto::Bytes b;
+    if (hex.size() > maxBytes * 2 || !tvccrypto::fromHex(hex, b)) return std::string();
+    return std::string(b.begin(), b.end());
+}
+
+constexpr int kMaxPicBytes = 3600;   // a 64x64 JPEG is about 2-3 kB; the hex form must fit one control message
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Everything a running server needs. Connection threads hold a shared_ptr to it,
+// so it stays alive until the last of them has finished, even after stop().
+// ---------------------------------------------------------------------------
+struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
+    std::atomic<bool> running{false};
+    uint16_t port = 0;
+    bool echo = false;
+    SOCKET udp = INVALID_SOCKET;
+    SOCKET listener = INVALID_SOCKET;
+    std::thread udpThread, tcpThread;
+    std::atomic<int> connections{0};
+
+    std::mutex mtx;   // guards clients and nextId
+    std::map<uint64_t, std::shared_ptr<Client>> clients;   // by session key
+    uint32_t nextId = 1;
+
+    std::function<void(const std::string&)> log;
+    std::function<void()> changed;
+    std::string password;       // guarded by mtx; the join password (mandatory)
+    std::string adminPassword;  // guarded by mtx; empty = nobody can become admin
+    std::map<std::string, std::string> adminKeys;   // identity id -> name, guarded by mtx
+    std::map<std::string, std::string> bannedKeys;  // identity id -> name, guarded by mtx
+    std::map<std::string, std::string> bannedIps;   // identity id -> IP address it was banned from, guarded by mtx
+    bool locked = false;        // guarded by mtx
+    std::string minClientVersion;   // guarded by mtx; clients older than this are refused
+    std::function<void()> listsChanged;   // guarded by mtx (copied before calling)
+    // Wrong-password tracking per IP address (guarded by mtx)
+    struct Fail { int count = 0; Clock::time_point until{}; };
+    std::map<uint32_t, Fail> fails;
+
+    // One key for all audio packets of this server run, handed to each player over the encrypted control
+    // connection. The server only uses it itself for the Discord bridge (tap / inject).
+    uint8_t groupKey[tvccrypto::kKeyBytes] = {};
+    tvccrypto::Aead groupAead;
+
+    // Virtual players (Discord bridge); guarded by mtx
+    struct Virtual { std::string name, discordId, avatar; uint16_t seq = 0; uint64_t ctr = 0; };
+    std::map<uint32_t, Virtual> virtuals;
+    std::function<void(uint32_t, const uint8_t*, size_t)> tap;   // guarded by mtx
+
+    void say(const std::string& s) { if (log) log(s); }
+    void notify() { if (changed) changed(); }
+
+    // mtx must be held
+    void broadcast(const std::string& line, uint64_t exceptToken) {
+        for (auto& kv : clients) {
+            if (kv.first == exceptToken) continue;
+            kv.second->send(line);
+        }
+    }
+
+    void fireListsChanged() {
+        std::function<void()> f;
+        { std::lock_guard<std::mutex> lock(mtx); f = listsChanged; }
+        if (f) f();
+    }
+
+    // Finds a connected user by id; mtx must be held
+    std::shared_ptr<Client> findById(uint32_t id) {
+        for (auto& kv : clients) if (kv.second->id == id) return kv.second;
+        return nullptr;
+    }
+
+    // Commands a connected user can send after joining (admin ones are checked here, not trusted from the client)
+    void handleCommand(const std::shared_ptr<Client>& c, const std::string& line, uint32_t ipKey) {
+        if (line.rfind("ST ", 0) == 0) {
+            int st = std::atoi(line.c_str() + 3) & 3;
+            std::lock_guard<std::mutex> lock(mtx);
+            if (!clients.count(c->token) || c->selfState == st) return;
+            c->selfState = st;
+            broadcast(presenceLine(*c), 0);
+            return;
+        }
+        if (line.rfind("INFO ", 0) == 0) {
+            std::string v = line.substr(5, 200);
+            for (char& ch : v) if (static_cast<unsigned char>(ch) < 32 || static_cast<unsigned char>(ch) > 126) ch = '?';
+            std::lock_guard<std::mutex> lock(mtx);
+            c->info = v;
+            return;
+        }
+        if (line.rfind("PIC", 0) == 0 && (line.size() == 3 || line[3] == ' ')) {
+            std::string data = line.size() > 4 ? fromHexString(line.substr(4), kMaxPicBytes) : std::string();
+            bool valid = data.empty() ||
+                         (data.size() >= 4 && ((static_cast<uint8_t>(data[0]) == 0xFF && static_cast<uint8_t>(data[1]) == 0xD8) ||
+                                              (static_cast<uint8_t>(data[0]) == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')));
+            if (!valid) { c->send("ERR That picture is not valid or too big."); return; }
+            std::string hash;
+            if (!data.empty()) {
+                tvccrypto::Bytes d = tvccrypto::sha256(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+                if (d.size() == 32) hash = tvccrypto::toHex(d.data(), 8);
+            }
+            std::lock_guard<std::mutex> lock(mtx);
+            if (!clients.count(c->token)) return;
+            c->pic = data;
+            c->avatar = hash;
+            broadcast(presenceLine(*c), 0);
+            return;
+        }
+        if (line.rfind("GETPIC ", 0) == 0) {
+            std::string hash = line.substr(7);
+            std::string data;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                for (auto& kv : clients)
+                    if (!hash.empty() && kv.second->avatar == hash) { data = kv.second->pic; break; }
+            }
+            if (!data.empty() && hash.size() <= 32 && dh::onlySafeChars(hash))
+                c->send("I\t" + hash + "\t" + tvccrypto::toHex(reinterpret_cast<const uint8_t*>(data.data()), data.size()));
+            return;
+        }
+
+        // Everything below is for admins only
+        bool isCmd = line.rfind("KICK ", 0) == 0 || line.rfind("BAN ", 0) == 0 || line.rfind("FMUTE ", 0) == 0 || line.rfind("LOCK ", 0) == 0;
+        if (!isCmd) return;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (!c->admin || !adminKeys.count(c->discordId)) {   // also false once the owner revoked it
+                c->admin = false;
+                c->send("ERR NOT_ALLOWED");
+                return;
+            }
+        }
+        if (line.rfind("LOCK ", 0) == 0) {
+            bool on = line.substr(5) == "1";
+            { std::lock_guard<std::mutex> lock(mtx); locked = on; broadcast(std::string("S\t") + (on ? "1" : "0"), 0); }
+            say(c->name + (on ? " locked the server" : " opened the server"));
+            notify();
+            return;
+        }
+        size_t sp = line.find(' ');
+        std::string rest = line.substr(sp + 1);
+        uint32_t target = static_cast<uint32_t>(std::strtoul(rest.c_str(), nullptr, 10));
+        std::string cmd = line.substr(0, sp);
+        std::shared_ptr<Client> t;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            t = findById(target);
+            if (!t || t->admin || t.get() == c.get()) { c->send("ERR NOT_ALLOWED"); return; }   // admins cannot act on admins (or themselves)
+            if (cmd == "FMUTE") {
+                size_t sp2 = rest.find(' ');
+                t->forceMuted = sp2 != std::string::npos && rest.substr(sp2 + 1) == "1";
+                broadcast(presenceLine(*t), 0);
+            } else if (cmd == "BAN") {
+                bannedKeys[t->discordId] = t->name;
+                bannedIps[t->discordId] = ipText(t->ip);
+                t->send("K\tban");   // tells the app not to reconnect by itself
+                cvcShutdownBoth(t->tcp);
+            } else if (cmd == "KICK") {
+                t->send("K\tkick");
+                cvcShutdownBoth(t->tcp);
+            }
+        }
+        if (cmd == "FMUTE") say(c->name + (t->forceMuted ? " muted " : " unmuted ") + t->name + " for everyone");
+        else if (cmd == "BAN") { say(c->name + " banned " + t->name); fireListsChanged(); }
+        else say(c->name + " removed " + t->name);
+        notify();
+    }
+
+    void handleConnection(SOCKET s) {
+        struct Guard {
+            Impl* self;
+            SOCKET s;
+            ~Guard() { cvcCloseSocket(s); --self->connections; }
+        } guard{this, s};
+
+        cvcSetTimeoutMs(s, SO_RCVTIMEO, 20000);
+        cvcSetTimeoutMs(s, SO_SNDTIMEO, 3000);
+
+        sockaddr_in peer{};
+        cvcSockLen peerLen = sizeof(peer);
+        getpeername(s, reinterpret_cast<sockaddr*>(&peer), &peerLen);
+
+        // 1. Key exchange in plain text (only public keys travel), 2. everything after is encrypted
+        std::string buf, line;
+        if (!readLine(s, buf, line)) return;
+        tvccrypto::Bytes clientPub;
+        if (line.rfind("HELLO2 ", 0) != 0 || !tvccrypto::fromHex(line.substr(7), clientPub)) {
+            sendLine(s, "ERR Please update Competitive VC (this server uses encryption).");
+            return;
+        }
+        auto chan = std::make_shared<tvccrypto::SecureStream>(true);
+        tvccrypto::Bytes serverPub;
+        uint8_t altKey[tvccrypto::kKeyBytes];
+        bool haveAltKey = false;   // see Ecdh::deriveAlt: the first message decides which of the two keys the client used
+        {
+            tvccrypto::Ecdh ecdh;
+            uint8_t key[tvccrypto::kKeyBytes];
+            if (!ecdh.generate() || !ecdh.derive(clientPub, key) || !chan->setKey(key)) {
+                sendLine(s, "ERR Encryption setup failed.");
+                return;
+            }
+            auto pub = ecdh.publicKey();
+            if (pub.size() != 64) return;
+            serverPub = pub;
+            haveAltKey = ecdh.deriveAlt(clientPub, altKey);
+            sendLine(s, "KEY " + tvccrypto::toHex(pub.data(), pub.size()));
+        }
+        auto readMessage = [&](std::string& out) -> bool {
+            for (;;) {
+                auto r = chan->next(out);
+                if (r == tvccrypto::SecureStream::kMessage) { haveAltKey = false; return true; }
+                if (r == tvccrypto::SecureStream::kBad) {
+                    if (haveAltKey) {   // the very first message did not open with the first key: try the other
+                        haveAltKey = false;
+                        if (!chan->setKey(altKey)) return false;
+                        continue;
+                    }
+                    return false;
+                }
+                if (chan->fill(s) <= 0) return false;   // closed, timed out or error
+            }
+        };
+        auto reply = [&](const std::string& m) { chan->sendMessage(s, m); };
+
+        if (!readMessage(line)) return;
+        // JOIN2 <identity public key hex> <signature hex> <name hex> <password hex> <client version>
+        std::string idPubHex, sigHex, nameHex, passHex, clientVersion;
+        {
+            std::vector<std::string> w;
+            size_t st = 0;
+            while (w.size() < 6) {
+                size_t sp = line.find(' ', st);
+                if (sp == std::string::npos) { w.push_back(line.substr(st)); break; }
+                w.push_back(line.substr(st, sp - st));
+                st = sp + 1;
+            }
+            if (w.size() != 6 || w[0] != "JOIN2") {
+                reply("ERR UPDATE_REQUIRED");   // a version from before the version check existed
+                return;
+            }
+            idPubHex = w[1]; sigHex = w[2]; nameHex = w[3]; passHex = w[4]; clientVersion = w[5];
+            std::string minV;
+            { std::lock_guard<std::mutex> lock(mtx); minV = minClientVersion; }
+            if (!minV.empty() && versionLess(clientVersion, minV)) {
+                say("Join refused: old version " + clientVersion.substr(0, 16));
+                reply("ERR UPDATE_REQUIRED");
+                return;
+            }
+        }
+        const uint32_t ipKey = peer.sin_addr.s_addr;
+
+        // A banned address is refused before anything else (a new key does not help)
+        {
+            std::string ipStr = ipText(peer.sin_addr);
+            std::lock_guard<std::mutex> lock(mtx);
+            for (auto& kv : bannedIps) {
+                if (kv.second == ipStr) {
+                    say("Join refused: banned address");
+                    reply("ERR You are banned from this server.");
+                    return;
+                }
+            }
+        }
+
+        // Too many wrong passwords from this address: refuse without even looking
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            auto f = fails.find(ipKey);
+            if (f != fails.end() && f->second.count >= kMaxFailures && Clock::now() < f->second.until) {
+                auto mins = std::chrono::duration_cast<std::chrono::minutes>(f->second.until - Clock::now()).count() + 1;
+                reply("ERR Too many wrong passwords. Try again in " + std::to_string(mins) + " minutes.");
+                return;
+            }
+        }
+
+        // Who is this? The user signs the handshake (both temporary keys) with their identity key.
+        tvccrypto::Bytes idPub, sig;
+        if (!tvccrypto::fromHex(idPubHex, idPub) || idPub.size() != 64 || !tvccrypto::fromHex(sigHex, sig) || sig.size() != 64) {
+            reply("ERR Please update Competitive VC.");
+            return;
+        }
+        {
+            tvccrypto::Bytes msg;
+            const char* tag = "CVC-JOIN1";
+            msg.insert(msg.end(), tag, tag + std::strlen(tag));
+            msg.insert(msg.end(), clientPub.begin(), clientPub.end());
+            msg.insert(msg.end(), serverPub.begin(), serverPub.end());
+            tvccrypto::Bytes digest = tvccrypto::sha256(msg.data(), msg.size());
+            if (!tvccrypto::verifySignature(idPub, digest, sig)) {
+                say("Join refused: bad identity signature");
+                reply("ERR Your identity could not be verified.");
+                return;
+            }
+        }
+        std::string userId = tvccrypto::identityId(idPub);
+        std::string givenPassword = fromHexString(passHex, 128);
+        bool isAdminPw = false;
+
+        {
+            std::string wanted, adminPw;
+            { std::lock_guard<std::mutex> lock(mtx); wanted = password; adminPw = adminPassword; }
+            // The admin password typed in the password field: not a way in, but it makes this user an admin
+            // (checked below, after the ban check); they then join again with the normal password.
+            isAdminPw = !adminPw.empty() && !sameSecret(adminPw, wanted) && sameSecret(adminPw, givenPassword);
+            if (wanted.empty()) {
+                reply("ERR This server has no password set, so it cannot accept anyone yet.");
+                return;
+            }
+            if (!isAdminPw && !sameSecret(wanted, givenPassword)) {
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    Fail& f = fails[ipKey];
+                    if (++f.count >= kMaxFailures) f.until = Clock::now() + std::chrono::minutes(10);
+                }
+                say("Join refused: wrong or missing password");
+                cvcSleepMs(1000);   // slows down anyone guessing
+                reply("ERR WRONG_PASSWORD");
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mtx);
+            fails.erase(ipKey);
+        }
+
+        std::string name = dh::cleanName(fromHexString(nameHex, 64));
+        if (name.empty()) name = "User";
+        bool isAdmin = false, grantedAdmin = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (bannedKeys.count(userId)) {
+                say(name + " tried to join but is banned");
+                reply("ERR You are banned from this server.");
+                return;
+            }
+            if (isAdminPw) {
+                adminKeys[userId] = name;
+                grantedAdmin = true;
+                isAdmin = true;
+            } else {
+                isAdmin = adminKeys.count(userId) != 0;
+            }
+            if (!grantedAdmin && locked && !isAdmin) {
+                say(name + " tried to join but the server is locked");
+                reply("ERR The server is locked right now. Ask an admin to open it.");
+                return;
+            }
+            if (isAdmin && adminKeys[userId] != name) {   // keep the shown name up to date
+                adminKeys[userId] = name;
+            }
+        }
+        if (grantedAdmin) {
+            say(name + " became an admin");
+            fireListsChanged();
+            notify();
+            reply("ERR ADMIN_GRANTED");   // the app tells them to join again with the normal password
+            return;
+        }
+        if (!running) return;
+
+        auto c = std::make_shared<Client>();
+        c->name = name;
+        c->discordId = userId;
+        c->admin = isAdmin;
+        c->tcp = s;
+        c->chan = chan;
+        c->ip = peer.sin_addr;
+
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (clients.size() >= kMaxClients) { reply("ERR The server is full."); return; }
+
+            // Same user joining again: drop the older session
+            for (auto& kv : clients) {
+                if (kv.second->discordId == c->discordId) cvcShutdownBoth(kv.second->tcp);
+            }
+
+            c->id = nextId++;
+            do { c->token = randomToken(); } while (clients.count(c->token));
+            clients[c->token] = c;
+
+            char key[17];
+            std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(c->token));
+            reply(std::string("OK ") + key + " " + std::to_string(c->id) + " " + tvccrypto::toHex(groupKey, sizeof(groupKey)) + " " + c->name);
+            for (auto& kv : clients) reply(presenceLine(*kv.second));   // full list, including you
+            for (auto& kv : virtuals) {
+                reply("P\t" + std::to_string(kv.first) + "\t" + kv.second.name + "\t" + kv.second.discordId + "\t" + kv.second.avatar);
+            }
+            reply(std::string("S\t") + (locked ? "1" : "0"));
+            broadcast(presenceLine(*c), c->token);
+            say(c->name + " joined (" + std::to_string(clients.size()) + " connected)");
+        }
+        notify();
+
+        cvcSetTimeoutMs(s, SO_RCVTIMEO, 45000);   // clients ping every 15 s
+        while (readMessage(line)) {
+            // PING just proves the client is still there. "RTT <ms>" is the client's measured ping: tell everybody.
+            if (line == "VID 1" || line == "VID 0") {
+                std::lock_guard<std::mutex> lock(mtx);
+                if (clients.count(c->token)) c->wantsVideo = (line == "VID 1");
+            }
+            handleCommand(c, line, peer.sin_addr.s_addr);
+            if (line.rfind("RTT ", 0) == 0) {
+                long ms = std::strtol(line.c_str() + 4, nullptr, 10);
+                if (ms >= 0 && ms < 10000) {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    if (clients.count(c->token)) {
+                        c->ping = static_cast<int>(ms);
+                        broadcast("L\t" + std::to_string(c->id) + "\t" + std::to_string(ms), 0);
+                    }
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            auto it = clients.find(c->token);
+            if (it != clients.end()) {
+                clients.erase(it);
+                broadcast("Q\t" + std::to_string(c->id), 0);
+            }
+            say(c->name + " left (" + std::to_string(clients.size()) + " connected)");
+        }
+        notify();
+    }
+
+    void tcpLoop(std::shared_ptr<Impl> self) {
+        while (running) {
+            SOCKET c = accept(listener, nullptr, nullptr);
+            if (c == INVALID_SOCKET) {
+                if (!running) break;
+                cvcSleepMs(50);
+                continue;
+            }
+            if (connections >= kMaxConnections) { cvcCloseSocket(c); continue; }
+            ++connections;
+            std::thread([self, c] { self->handleConnection(c); }).detach();
+        }
+    }
+
+    void udpLoop() {
+        char buf[kMaxPacketSize + 64];
+        while (running) {
+            sockaddr_in from{};
+            cvcSockLen fromLen = sizeof(from);
+            int n = recvfrom(udp, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+            if (n == SOCKET_ERROR) {
+                if (!running) break;
+                cvcSleepMs(1);
+                continue;
+            }
+            if (n < kHeaderSize || n > kMaxPacketSize) continue;
+
+            PacketHeader h;
+            std::memcpy(&h, buf, sizeof(h));
+            if (h.magic != kMagic || h.token == 0) continue;
+
+            std::lock_guard<std::mutex> lock(mtx);
+            auto it = clients.find(h.token);
+            if (it == clients.end()) continue;                  // not joined: ignore
+            Client& c = *it->second;
+            if (from.sin_addr.s_addr != c.ip.s_addr) continue;  // key used from a different address: ignore
+            c.udp = from;
+            c.hasUdp = true;
+
+            if (h.type == kPing) {
+                // Ping: send the packet straight back (same payload) so the client can measure the round trip
+                h.type = kPong;
+                h.senderId = 0;
+                h.token = 0;
+                std::memcpy(buf, &h, sizeof(h));
+                sendto(udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&from), sizeof(from));
+            } else if (h.type == kVideo) {
+                // Camera video: nothing to look at, just pass it on to those who asked for it (never back to the sender)
+                int body = n - kHeaderSize - kAudioCounterBytes;
+                if (body < kAudioTagBytes + kVideoHeaderBytes + 1 || body > kAudioTagBytes + kVideoHeaderBytes + kMaxVideoChunk) continue;
+                h.senderId = c.id;
+                h.token = 0;
+                std::memcpy(buf, &h, sizeof(h));
+                for (auto& kv : clients) {
+                    Client& o = *kv.second;
+                    if (!o.hasUdp || !o.wantsVideo || &o == &c) continue;
+                    sendto(udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&o.udp), sizeof(o.udp));
+                }
+            } else if (h.type == kAudio) {
+                int body = n - kHeaderSize - kAudioCounterBytes;   // encrypted Opus + tag
+                if (body < kAudioTagBytes + 1 || body > kAudioTagBytes + kMaxOpusBytes) continue;
+                if (c.forceMuted) continue;   // muted for everybody by an admin
+                if (tap) {
+                    // Only for the Discord bridge: decrypt a copy for it. The packet itself goes on untouched.
+                    uint64_t counter;
+                    std::memcpy(&counter, buf + kHeaderSize, sizeof(counter));
+                    uint8_t nonce[tvccrypto::kNonceBytes];
+                    tvccrypto::audioNonce(c.id, counter, nonce);
+                    const uint8_t aad = kAudio;
+                    uint8_t opus[kMaxOpusBytes];
+                    if (groupAead.open(nonce, &aad, 1, reinterpret_cast<const uint8_t*>(buf) + kHeaderSize + kAudioCounterBytes,
+                                       static_cast<size_t>(body), opus))
+                        tap(c.id, opus, static_cast<size_t>(body - kAudioTagBytes));
+                }
+                // Stamp the real sender, hide the session key, forward to everyone else
+                h.senderId = c.id;
+                h.token = 0;
+                std::memcpy(buf, &h, sizeof(h));
+                for (auto& kv : clients) {
+                    Client& o = *kv.second;
+                    if (!o.hasUdp) continue;
+                    if (!echo && &o == &c) continue;
+                    sendto(udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&o.udp), sizeof(o.udp));
+                }
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+RelayServer::RelayServer() = default;
+RelayServer::~RelayServer() { stop(); }
+
+void RelayServer::setLogger(std::function<void(const std::string&)> log) { log_ = std::move(log); }
+void RelayServer::setChangeNotifier(std::function<void()> notify) { changed_ = std::move(notify); }
+
+bool RelayServer::running() const { return p_ && p_->running; }
+uint16_t RelayServer::port() const { return p_ ? p_->port : 0; }
+
+bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
+    if (p_) { error = "The server is already running."; return false; }
+    if (g_ipSalt.empty()) { g_ipSalt.resize(16); tvccrypto::randomBytes(g_ipSalt.data(), g_ipSalt.size()); }
+    if (password_.size() < kMinPasswordLength) {
+        error = "Set a server password of at least " + std::to_string(kMinPasswordLength) + " characters first.";
+        return false;
+    }
+
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { error = "Network startup failed."; return false; }
+#else
+    signal(SIGPIPE, SIG_IGN);   // a client vanishing must not kill the server
+#endif
+
+    auto fail = [&](const std::string& msg, SOCKET a, SOCKET b) {
+        if (a != INVALID_SOCKET) cvcCloseSocket(a);
+        if (b != INVALID_SOCKET) cvcCloseSocket(b);
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        error = msg;
+        return false;
+    };
+
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (u == INVALID_SOCKET || l == INVALID_SOCKET) return fail("Could not create network sockets.", u, l);
+
+#ifdef _WIN32
+    // Windows quirk: without this, a client vanishing makes recvfrom() fail
+    BOOL off = FALSE;
+    DWORD bytesReturned = 0;
+    WSAIoctl(u, SIO_UDP_CONNRESET, &off, sizeof(off), nullptr, 0, &bytesReturned, nullptr, nullptr);
+#else
+    int yes = 1;
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));   // restart without waiting for old connections
+#endif
+
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_port = htons(port);
+    if (bind(u, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == SOCKET_ERROR ||
+        bind(l, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == SOCKET_ERROR ||
+        listen(l, SOMAXCONN) == SOCKET_ERROR) {
+        return fail("Could not use port " + std::to_string(port) + ". Is another server already running on it?", u, l);
+    }
+
+    auto impl = std::make_shared<Impl>();
+    impl->port = port;
+    impl->echo = echo;
+    impl->udp = u;
+    impl->listener = l;
+    impl->log = log_;
+    impl->changed = changed_;
+    impl->tap = tap_;
+    impl->password = password_;
+    impl->adminPassword = adminPassword_;
+    impl->minClientVersion = minVersion_;
+    impl->listsChanged = listsChanged_;
+    impl->locked = locked_;
+    for (auto& e : admins_) impl->adminKeys[e.userId] = e.name;
+    for (auto& e : bans_) { impl->bannedKeys[e.userId] = e.name; if (!e.ip.empty()) impl->bannedIps[e.userId] = e.ip; }
+    if (!tvccrypto::randomBytes(impl->groupKey, sizeof(impl->groupKey)) || !impl->groupAead.setKey(impl->groupKey))
+        return fail("Could not set up encryption.", u, l);
+    impl->running = true;
+    impl->udpThread = std::thread([impl] { impl->udpLoop(); });
+    impl->tcpThread = std::thread([impl] { impl->tcpLoop(impl); });
+    p_ = impl;
+
+    impl->say("Server started on port " + std::to_string(port) + " (UDP + TCP)" + (echo ? ", echo mode" : ""));
+    return true;
+}
+
+void RelayServer::stop() {
+    std::shared_ptr<Impl> s = std::move(p_);
+    p_.reset();
+    if (!s) return;
+
+    s->running = false;
+    {
+        std::lock_guard<std::mutex> lock(s->mtx);
+        s->tap = nullptr;
+        s->virtuals.clear();
+    }
+    cvcCloseSocket(s->udp);        // wakes the audio thread
+    cvcCloseSocket(s->listener);   // wakes the accept thread
+    {
+        std::lock_guard<std::mutex> lock(s->mtx);
+        for (auto& kv : s->clients) cvcShutdownBoth(kv.second->tcp);   // ends every connection thread
+    }
+    if (s->udpThread.joinable()) s->udpThread.join();
+    if (s->tcpThread.joinable()) s->tcpThread.join();
+
+    // Connection threads finish by themselves; a login check with Discord can take a few seconds
+    for (int i = 0; i < 300 && s->connections > 0; ++i) cvcSleepMs(10);
+
+    s->say("Server stopped");
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+std::vector<RelayServer::ClientInfo> RelayServer::clients() const {
+    std::vector<ClientInfo> out;
+    if (!p_) return out;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    auto now = Clock::now();
+    for (const auto& kv : p_->clients) {
+        ClientInfo ci;
+        ci.id = kv.second->id;
+        ci.name = kv.second->name;
+        ci.userId = kv.second->discordId;
+        ci.admin = kv.second->admin;
+        ci.forceMuted = kv.second->forceMuted;
+        ci.pingMs = kv.second->ping;
+        ci.udpOk = kv.second->hasUdp;
+        ci.video = kv.second->wantsVideo;
+        {
+            const std::string& inf = kv.second->info;
+            size_t a = inf.find('|');
+            size_t b = a == std::string::npos ? a : inf.find('|', a + 1);
+            ci.version = inf.substr(0, a);
+            if (a != std::string::npos) ci.audio = inf.substr(a + 1, b == std::string::npos ? std::string::npos : b - a - 1);
+            if (b != std::string::npos) ci.quality = std::atoi(inf.c_str() + b + 1);
+        }
+        ci.secondsOnline = std::chrono::duration_cast<std::chrono::seconds>(now - kv.second->joined).count();
+        out.push_back(ci);
+    }
+    return out;
+}
+
+uint32_t RelayServer::addVirtualPlayer(const std::string& name, const std::string& discordId, const std::string& avatar) {
+    if (!p_ || !p_->running) return 0;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    uint32_t id = p_->nextId++;
+    Impl::Virtual v;
+    v.name = dh::cleanName(name);
+    if (v.name.empty()) v.name = "Discord user";
+    v.discordId = dh::onlySafeChars(discordId) ? discordId : "";
+    (void)avatar;   // Discord pictures are not used any more: the user list shows initials for them
+    v.avatar = "";
+    p_->broadcast("P\t" + std::to_string(id) + "\t" + v.name + "\t" + v.discordId + "\t" + v.avatar, 0);
+    p_->virtuals[id] = v;
+    return id;
+}
+
+void RelayServer::removeVirtualPlayer(uint32_t id) {
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    if (p_->virtuals.erase(id)) p_->broadcast("Q\t" + std::to_string(id), 0);
+}
+
+void RelayServer::injectAudio(uint32_t id, const uint8_t* opus, size_t length) {
+    if (!p_ || !p_->running || length == 0 || length > static_cast<size_t>(kMaxOpusBytes)) return;
+    char buf[kMaxPacketSize];
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    auto it = p_->virtuals.find(id);
+    if (it == p_->virtuals.end()) return;
+    PacketHeader h{};
+    h.magic = kMagic;
+    h.type = kAudio;
+    h.seq = it->second.seq++;
+    h.senderId = id;
+    h.token = 0;
+    std::memcpy(buf, &h, sizeof(h));
+    uint64_t counter = ++it->second.ctr;
+    std::memcpy(buf + sizeof(h), &counter, sizeof(counter));
+    uint8_t nonce[tvccrypto::kNonceBytes];
+    tvccrypto::audioNonce(id, counter, nonce);
+    const uint8_t aad = kAudio;
+    if (!p_->groupAead.seal(nonce, &aad, 1, opus, length, reinterpret_cast<uint8_t*>(buf) + sizeof(h) + kAudioCounterBytes)) return;
+    int n = static_cast<int>(sizeof(h) + kAudioCounterBytes + length + kAudioTagBytes);
+    for (auto& kv : p_->clients) {
+        Client& o = *kv.second;
+        if (!o.hasUdp) continue;
+        sendto(p_->udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&o.udp), sizeof(o.udp));
+    }
+}
+
+void RelayServer::setPassword(const std::string& pw) {
+    password_ = pw;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->password = pw;
+}
+
+void RelayServer::setIpSalt(const std::string& hex) {
+    tvccrypto::Bytes b;
+    if (hex.size() >= 16 && tvccrypto::fromHex(hex, b)) g_ipSalt = b;
+}
+
+void RelayServer::setMinClientVersion(const std::string& v) {
+    minVersion_ = v;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->minClientVersion = v;
+}
+
+void RelayServer::setAdminPassword(const std::string& pw) {
+    adminPassword_ = pw;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->adminPassword = pw;
+}
+
+void RelayServer::setAdmins(const std::vector<KeyEntry>& list) {
+    admins_ = list;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->adminKeys.clear();
+    for (auto& e : list) p_->adminKeys[e.userId] = e.name;
+}
+
+void RelayServer::setBans(const std::vector<KeyEntry>& list) {
+    bans_ = list;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->bannedKeys.clear();
+    p_->bannedIps.clear();
+    for (auto& e : list) { p_->bannedKeys[e.userId] = e.name; if (!e.ip.empty()) p_->bannedIps[e.userId] = e.ip; }
+}
+
+std::vector<RelayServer::KeyEntry> RelayServer::admins() const {
+    if (!p_) return admins_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    std::vector<KeyEntry> out;
+    for (auto& kv : p_->adminKeys) out.push_back({kv.first, kv.second});
+    return out;
+}
+
+std::vector<RelayServer::KeyEntry> RelayServer::bans() const {
+    if (!p_) return bans_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    std::vector<KeyEntry> out;
+    for (auto& kv : p_->bannedKeys) {
+        auto ip = p_->bannedIps.find(kv.first);
+        out.push_back({kv.first, kv.second, ip == p_->bannedIps.end() ? std::string() : ip->second});
+    }
+    return out;
+}
+
+void RelayServer::setListsChangedNotifier(std::function<void()> notify) {
+    listsChanged_ = notify;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->listsChanged = std::move(notify);
+}
+
+void RelayServer::revokeAdmin(const std::string& userId) {
+    if (!p_) {
+        for (size_t i = 0; i < admins_.size(); ++i) if (admins_[i].userId == userId) { admins_.erase(admins_.begin() + i); break; }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(p_->mtx);
+        p_->adminKeys.erase(userId);
+        for (auto& kv : p_->clients) {
+            if (kv.second->discordId == userId && kv.second->admin) {
+                kv.second->admin = false;
+                p_->broadcast(presenceLine(*kv.second), 0);
+            }
+        }
+    }
+    p_->fireListsChanged();
+}
+
+void RelayServer::unban(const std::string& userId) {
+    if (!p_) {
+        for (size_t i = 0; i < bans_.size(); ++i) if (bans_[i].userId == userId) { bans_.erase(bans_.begin() + i); break; }
+        return;
+    }
+    { std::lock_guard<std::mutex> lock(p_->mtx); p_->bannedKeys.erase(userId); p_->bannedIps.erase(userId); }
+    p_->fireListsChanged();
+}
+
+void RelayServer::ban(uint32_t id) {
+    if (!p_) return;
+    std::string name;
+    {
+        std::lock_guard<std::mutex> lock(p_->mtx);
+        auto t = p_->findById(id);
+        if (!t) return;
+        name = t->name;
+        p_->bannedKeys[t->discordId] = t->name;
+        p_->bannedIps[t->discordId] = ipText(t->ip);
+        t->send("K\tban");
+        cvcShutdownBoth(t->tcp);
+    }
+    p_->say(name + " was banned by the server");
+    p_->fireListsChanged();
+}
+
+void RelayServer::setLocked(bool on) {
+    locked_ = on;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->locked = on;
+    p_->broadcast(std::string("S\t") + (on ? "1" : "0"), 0);
+}
+
+bool RelayServer::locked() const {
+    if (!p_) return locked_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    return p_->locked;
+}
+
+void RelayServer::setAudioTap(AudioTap t) {
+    tap_ = t;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->tap = std::move(t);
+}
+
+void RelayServer::kick(uint32_t id) {
+    if (!p_) return;
+    std::string name;
+    {
+        std::lock_guard<std::mutex> lock(p_->mtx);
+        for (auto& kv : p_->clients) {
+            if (kv.second->id == id) {
+                name = kv.second->name;
+                kv.second->send("K\tkick");
+                cvcShutdownBoth(kv.second->tcp);   // the connection thread then removes them
+            }
+        }
+    }
+    if (!name.empty()) p_->say(name + " was removed by the server");
+}

@@ -1,0 +1,15 @@
+services:
+  competitive-vc:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: competitive-vc
+    container_name: competitive-vc
+    restart: unless-stopped
+    network_mode: host          # keeps UDP audio simple and low-latency (the server uses port 40000)
+    environment:
+      CVC_PASSWORD: "change-me-please"        # join password, at least 6 characters
+      CVC_ADMIN_PASSWORD: "change-me-too-8+"  # optional; type it as the password to become admin
+      CVC_PORT: "40000"
+    volumes:
+      - ./data:/data            # admins, bans, status

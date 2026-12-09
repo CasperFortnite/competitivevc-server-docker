@@ -1,0 +1,108 @@
+#pragma once
+// Competitive VC - the relay server as a reusable piece.
+// Used by server.cpp (console) and server_gui.cpp (window).
+//
+// UDP port N : audio relay. Every audio packet must carry a session key.
+// TCP port N : joining and the user list. A client proves who it is by signing the handshake with its
+//              own identity key (no accounts, no login service), sends the server password and gets a
+//              session key. A separate admin password lets a user become an admin of this server.
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+constexpr size_t kMinPasswordLength = 6;   // the server refuses shorter passwords
+
+class RelayServer {
+public:
+    struct ClientInfo {
+        uint32_t id = 0;
+        std::string name;
+        std::string userId;       // the user's identity id (stable between joins)
+        bool admin = false;
+        bool forceMuted = false;
+        // What the client reports about itself (never an address): shown in the server window
+        int pingMs = -1;
+        std::string version, audio;   // client version, sound system and buffer size
+        int quality = 1;              // voice quality 0 normal, 1 high, 2 max
+        bool udpOk = false;           // audio packets are arriving
+        bool video = false;           // receiving video
+        long long secondsOnline = 0;
+    };
+    struct KeyEntry { std::string userId, name, ip; };   // an admin, or a banned user (a ban covers the key and the IP address it had)
+
+    RelayServer();
+    ~RelayServer();
+    RelayServer(const RelayServer&) = delete;
+    RelayServer& operator=(const RelayServer&) = delete;
+
+    // One line of text per event ("Casper joined (2 connected)"). Called from background
+    // threads, so keep it short (queue the text, wake a window). Set before start().
+    void setLogger(std::function<void(const std::string&)> log);
+
+    // Called (from a background thread) when someone joins or leaves.
+    void setChangeNotifier(std::function<void()> notify);
+
+    // The server password is mandatory: start() refuses to run without one. Can be changed while running
+    // (it applies to the next user who joins).
+    void setPassword(const std::string& password);
+    // The admin password lets a user "become admin" once; their identity is then remembered in the admin list.
+    // Empty = nobody can become admin.
+    void setAdminPassword(const std::string& password);
+    // Clients older than this version (like "1.2.0") are refused with "UPDATE_REQUIRED". Empty = accept all.
+    void setMinClientVersion(const std::string& version);
+    // Secret (hex) that makes the saved address hashes of bans unreadable; keep it in the server settings.
+    void setIpSalt(const std::string& hex);
+    // Admin and ban lists (loaded from / saved to the server settings by the window).
+    void setAdmins(const std::vector<KeyEntry>& list);
+    void setBans(const std::vector<KeyEntry>& list);
+    std::vector<KeyEntry> admins() const;
+    std::vector<KeyEntry> bans() const;
+    // Called (from a background thread) when the admin or ban list changed, so it can be saved.
+    void setListsChangedNotifier(std::function<void()> notify);
+    void revokeAdmin(const std::string& userId);
+    void unban(const std::string& userId);
+    // Banned from the window by a connected user's id (also disconnects them).
+    void ban(uint32_t id);
+    void setLocked(bool on);   // nobody new can join (admins still can)
+    bool locked() const;
+
+    // Opens UDP + TCP on the port. On failure returns false and fills 'error'.
+    bool start(uint16_t port, bool echo, std::string& error);
+
+    // Disconnects everybody and closes the ports. Safe to call when not running.
+    void stop();
+
+    bool running() const;
+    uint16_t port() const;
+    std::vector<ClientInfo> clients() const;
+
+    // Disconnects one user (they can join again).
+    void kick(uint32_t id);
+
+    // --- Hooks for the Discord bridge -------------------------------------------------
+    // A virtual player appears in everybody's player list like a normal player, but has no
+    // connection: whoever owns it (the bridge) feeds its audio with injectAudio().
+    // They are removed automatically when the server stops. Returns 0 if not running.
+    uint32_t addVirtualPlayer(const std::string& name, const std::string& discordId, const std::string& avatar);
+    void removeVirtualPlayer(uint32_t id);
+    // Sends one Opus frame (20 ms) as coming from a virtual player to every connected player.
+    void injectAudio(uint32_t virtualId, const uint8_t* opus, size_t length);
+    // Gets a copy of every audio frame sent by real players (never the virtual ones).
+    // Called on the network thread: it must return quickly. Pass an empty function to remove.
+    using AudioTap = std::function<void(uint32_t senderId, const uint8_t* opus, size_t length)>;
+    void setAudioTap(AudioTap tap);
+
+private:
+    struct Impl;
+    std::shared_ptr<Impl> p_;
+    std::function<void(const std::string&)> log_;
+    std::function<void()> changed_;
+    AudioTap tap_;
+    std::string password_, adminPassword_, minVersion_;
+    std::vector<KeyEntry> admins_, bans_;
+    std::function<void()> listsChanged_;
+    bool locked_ = false;
+};

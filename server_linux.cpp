@@ -1,0 +1,264 @@
+// Competitive VC - headless server for Linux and Docker (the Windows program with the window is server_gui.cpp).
+//
+//   cvc-server                     run the server (settings come from environment variables)
+//   cvc-server status              who is connected, with ping and details (the "User info" window)
+//   cvc-server admins | bans       list admins / banned users
+//   cvc-server revoke <id>         take admin rights away (the first letters of the id are enough)
+//   cvc-server unban <id>          lift a ban
+//
+// Environment variables:
+//   CVC_PASSWORD        join password, at least 6 characters (required)
+//   CVC_ADMIN_PASSWORD  typed instead of the join password it makes a user an admin; at least 8 characters,
+//                       different from CVC_PASSWORD (optional)
+//   CVC_PORT            default 40000 (TCP and UDP)
+//   CVC_DATA            folder for admins, bans and status (default /data: mount a volume there)
+//   CVC_ECHO            1 = send your own audio back (for testing)
+//
+// Network addresses are never shown, logged or saved as readable text.
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <sys/stat.h>
+
+#include "crypto.h"
+#include "protocol.h"
+#include "server_core.h"
+#include "version.h"
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+void onSignal(int) { g_stop = true; }
+
+std::string env(const char* name, const std::string& fallback = "") {
+    const char* v = std::getenv(name);
+    return (v && *v) ? std::string(v) : fallback;
+}
+
+std::string g_data;
+std::string path(const char* file) { return g_data + "/" + file; }
+
+long long mtimeOf(const std::string& p) {
+    struct stat st;
+    return stat(p.c_str(), &st) == 0 ? static_cast<long long>(st.st_mtime) * 1000000000LL + st.st_mtim.tv_nsec : 0;
+}
+
+std::string readAll(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void writeAtomic(const std::string& p, const std::string& text) {
+    std::string tmp = p + ".tmp";
+    { std::ofstream f(tmp, std::ios::binary | std::ios::trunc); f << text; }
+    std::rename(tmp.c_str(), p.c_str());
+}
+
+std::string cleanField(std::string s) {
+    for (char& c : s) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+    return s;
+}
+
+std::vector<RelayServer::KeyEntry> loadList(const char* file) {
+    std::vector<RelayServer::KeyEntry> out;
+    std::istringstream in(readAll(path(file)));
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> f;
+        size_t st = 0;
+        for (;;) {
+            size_t t = line.find('\t', st);
+            if (t == std::string::npos) { f.push_back(line.substr(st)); break; }
+            f.push_back(line.substr(st, t - st));
+            st = t + 1;
+        }
+        if (!f[0].empty()) out.push_back({f[0], f.size() > 1 ? f[1] : "", f.size() > 2 ? f[2] : ""});
+    }
+    return out;
+}
+
+std::string listText(const std::vector<RelayServer::KeyEntry>& list) {
+    std::string t = "# id <TAB> name <TAB> address hash (bans only). Delete a line to remove it; the server notices within seconds.\n";
+    for (const auto& e : list) t += e.userId + "\t" + cleanField(e.name) + "\t" + e.ip + "\n";
+    return t;
+}
+
+std::string timestamp() {
+    time_t t = time(nullptr);
+    tm lt{};
+    localtime_r(&t, &lt);
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &lt);
+    return buf;
+}
+
+std::string duration(long long s) {
+    long long h = s / 3600, m = (s / 60) % 60;
+    return h > 0 ? std::to_string(h) + " h " + std::to_string(m) + " min" : std::to_string(m) + " min " + std::to_string(s % 60) + " s";
+}
+
+std::string statusText(RelayServer& server) {
+    auto clients = server.clients();
+    std::string t = "Competitive VC server " TVC_VERSION " - " + std::to_string(clients.size()) + " connected" +
+                    (server.locked() ? " (locked)" : "") + "\n";
+    static const char* q[] = {"Normal (32 kbit/s)", "High (48 kbit/s)", "Max (64 kbit/s)"};
+    for (const auto& c : clients) {
+        t += "\n" + c.name + (c.admin ? "  [admin]" : "") + (c.forceMuted ? "  [muted by admin]" : "") + "\n";
+        t += "    Online: " + duration(c.secondsOnline) + "     Ping: " + (c.pingMs >= 0 ? std::to_string(c.pingMs) + " ms" : "?") + "\n";
+        t += "    Version: " + (c.version.empty() ? std::string("?") : c.version) + "     Voice quality: " + q[c.quality < 0 || c.quality > 2 ? 1 : c.quality] + "\n";
+        t += "    Sound: " + (c.audio.empty() ? std::string("?") : c.audio) + "\n";
+        t += std::string("    Audio connection: ") + (c.udpOk ? "working" : "not yet (UDP port blocked?)") + "     Video: " + (c.video ? "receiving" : "off") + "\n";
+        t += "    ID: " + c.userId.substr(0, 8) + "\n";
+    }
+    return t;
+}
+
+// ---- command line helpers (they edit the files; the running server notices) ----
+int printList(const char* file, bool bans) {
+    auto list = loadList(file);
+    if (list.empty()) std::printf("%s\n", bans ? "Nobody is banned." : "There are no admins.");
+    for (const auto& e : list) std::printf("%s  %s%s\n", e.userId.substr(0, 8).c_str(), e.name.c_str(), (bans && !e.ip.empty()) ? "  (address banned too)" : "");
+    return 0;
+}
+
+int removeFrom(const char* file, const std::string& prefix, const char* what) {
+    if (prefix.size() < 4) { std::fprintf(stderr, "Give at least the first 4 letters of the id (see the list).\n"); return 1; }
+    auto list = loadList(file);
+    std::vector<RelayServer::KeyEntry> keep;
+    int hits = 0;
+    for (const auto& e : list) {
+        if (e.userId.compare(0, prefix.size(), prefix) == 0) ++hits; else keep.push_back(e);
+    }
+    if (hits == 0) { std::fprintf(stderr, "No match for '%s'.\n", prefix.c_str()); return 1; }
+    if (hits > 1) { std::fprintf(stderr, "'%s' matches %d entries: type more of the id.\n", prefix.c_str(), hits); return 1; }
+    writeAtomic(path(file), listText(keep));
+    std::printf("%s. The server applies it within a few seconds.\n", what);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    g_data = env("CVC_DATA", "/data");
+    mkdir(g_data.c_str(), 0755);
+
+    std::string cmd = argc > 1 ? argv[1] : "run";
+    if (cmd == "status") { std::fputs(readAll(path("status.txt")).c_str(), stdout); return 0; }
+    if (cmd == "admins") return printList("admins.txt", false);
+    if (cmd == "bans") return printList("bans.txt", true);
+    if (cmd == "revoke" && argc > 2) return removeFrom("admins.txt", argv[2], "Admin rights removed");
+    if (cmd == "unban" && argc > 2) return removeFrom("bans.txt", argv[2], "Ban lifted");
+    if (cmd != "run") { std::fprintf(stderr, "Usage: cvc-server [run|status|admins|bans|revoke <id>|unban <id>]\n"); return 1; }
+
+    std::string password = env("CVC_PASSWORD"), adminPassword = env("CVC_ADMIN_PASSWORD");
+    if (password.size() < kMinPasswordLength) {
+        std::fprintf(stderr, "Set CVC_PASSWORD to a join password of at least %zu characters.\n", kMinPasswordLength);
+        return 2;
+    }
+    if (!adminPassword.empty() && (adminPassword.size() < 8 || adminPassword == password)) {
+        std::fprintf(stderr, "CVC_ADMIN_PASSWORD must have at least 8 characters and differ from CVC_PASSWORD: admin by password is OFF.\n");
+        adminPassword.clear();
+    }
+    int port = std::atoi(env("CVC_PORT", "40000").c_str());
+    if (port < 1 || port > 65535) { std::fprintf(stderr, "CVC_PORT must be 1-65535.\n"); return 2; }
+
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+
+    RelayServer server;
+    std::mutex logMtx;
+    server.setLogger([&](const std::string& line) {
+        std::lock_guard<std::mutex> l(logMtx);
+        std::printf("%s  %s\n", timestamp().c_str(), line.c_str());
+    });
+
+    // secret that makes the saved address hashes of bans unreadable (made once)
+    std::string salt = readAll(path("ipsalt.txt"));
+    while (!salt.empty() && (salt.back() == '\n' || salt.back() == '\r')) salt.pop_back();
+    if (salt.size() < 32) {
+        uint8_t raw[16];
+        tvccrypto::randomBytes(raw, sizeof(raw));
+        salt = tvccrypto::toHex(raw, sizeof(raw));
+        writeAtomic(path("ipsalt.txt"), salt + "\n");
+        chmod(path("ipsalt.txt").c_str(), 0600);
+    }
+    server.setIpSalt(salt);
+
+    server.setPassword(password);
+    server.setAdminPassword(adminPassword);
+    server.setMinClientVersion(TVC_VERSION);   // everyone must run at least this server's own version
+    server.setAdmins(loadList("admins.txt"));
+    server.setBans(loadList("bans.txt"));
+
+    std::atomic<long long> adminsMtime{0}, bansMtime{0};
+    std::mutex fileMtx;
+    auto saveLists = [&] {
+        std::lock_guard<std::mutex> l(fileMtx);
+        writeAtomic(path("admins.txt"), listText(server.admins()));
+        writeAtomic(path("bans.txt"), listText(server.bans()));
+        adminsMtime = mtimeOf(path("admins.txt"));
+        bansMtime = mtimeOf(path("bans.txt"));
+    };
+    server.setListsChangedNotifier(saveLists);
+
+    std::string err;
+    if (!server.start(static_cast<uint16_t>(port), env("CVC_ECHO") == "1", err)) {
+        std::fprintf(stderr, "Could not start: %s\n", err.c_str());
+        return 1;
+    }
+    saveLists();
+    std::printf("%s  Competitive VC server %s is running. Admin by password: %s.\n", timestamp().c_str(), TVC_VERSION,
+                adminPassword.empty() ? "off" : "on");
+
+    std::string lastStatus;
+    while (!g_stop) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+
+        // The command line (cvc-server revoke / unban) edits the files: apply what was removed
+        {
+            std::lock_guard<std::mutex> l(fileMtx);
+            if (mtimeOf(path("admins.txt")) != adminsMtime) {
+                adminsMtime = mtimeOf(path("admins.txt"));
+                auto want = loadList("admins.txt");
+                for (const auto& cur : server.admins()) {
+                    bool keep = false;
+                    for (const auto& w : want) if (w.userId == cur.userId) keep = true;
+                    if (!keep) { fileMtx.unlock(); server.revokeAdmin(cur.userId); fileMtx.lock(); }
+                }
+            }
+            if (mtimeOf(path("bans.txt")) != bansMtime) {
+                bansMtime = mtimeOf(path("bans.txt"));
+                auto want = loadList("bans.txt");
+                for (const auto& cur : server.bans()) {
+                    bool keep = false;
+                    for (const auto& w : want) if (w.userId == cur.userId) keep = true;
+                    if (!keep) { fileMtx.unlock(); server.unban(cur.userId); fileMtx.lock(); }
+                }
+            }
+        }
+
+        std::string st = statusText(server);
+        if (st != lastStatus) { lastStatus = st; writeAtomic(path("status.txt"), st); }
+    }
+
+    std::printf("%s  Stopping...\n", timestamp().c_str());
+    server.stop();
+    return 0;
+}
