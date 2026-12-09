@@ -23,6 +23,7 @@
 #include "textutil.h"
 #include "protocol.h"
 #include "server_core.h"
+#include "version.h"
 
 #ifdef _WIN32
 #ifndef SIO_UDP_CONNRESET
@@ -77,7 +78,7 @@ struct Client {
     uint32_t id = 0;
     uint64_t token = 0;      // session key used in UDP packets
     std::string name;
-    std::string discordId;   // the user's identity id (the field keeps its old name: it is what clients key volume/mute on)
+    std::string userId;   // the user's identity id (what clients key volume/mute on)
     std::string avatar;      // hash of the profile picture ("" = none)
     std::string pic;         // the picture itself (a small JPEG/PNG)
     bool admin = false;
@@ -98,7 +99,7 @@ struct Client {
 
 std::string presenceLine(const Client& c) {
     int flags = (c.admin ? 1 : 0) | (c.forceMuted ? 2 : 0) | ((c.selfState & 1) ? 4 : 0) | ((c.selfState & 2) ? 8 : 0);
-    return "P\t" + std::to_string(c.id) + "\t" + c.name + "\t" + c.discordId + "\t" + c.avatar + "\t" + std::to_string(c.ping) +
+    return "P\t" + std::to_string(c.id) + "\t" + c.name + "\t" + c.userId + "\t" + c.avatar + "\t" + std::to_string(c.ping) +
            "\t" + std::to_string(flags);
 }
 
@@ -174,19 +175,15 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     int maxUsers = RelayServer::kDefaultMaxUsers;   // guarded by mtx
     std::string minClientVersion;   // guarded by mtx; clients older than this are refused
     std::function<void()> listsChanged;   // guarded by mtx (copied before calling)
+    std::function<void()> settingsChanged;   // guarded by mtx (copied before calling)
+    std::function<void()> updateHandler;     // guarded by mtx (copied before calling); empty = cannot update from here
     // Wrong-password tracking per IP address (guarded by mtx)
     struct Fail { int count = 0; Clock::time_point until{}; };
     std::map<uint32_t, Fail> fails;
 
     // One key for all audio packets of this server run, handed to each player over the encrypted control
-    // connection. The server only uses it itself for the Discord bridge (tap / inject).
+    // connection. The server never decrypts audio itself: it only forwards the packets.
     uint8_t groupKey[tvccrypto::kKeyBytes] = {};
-    tvccrypto::Aead groupAead;
-
-    // Virtual players (Discord bridge); guarded by mtx
-    struct Virtual { std::string name, discordId, avatar; uint16_t seq = 0; uint64_t ctr = 0; };
-    std::map<uint32_t, Virtual> virtuals;
-    std::function<void(uint32_t, const uint8_t*, size_t)> tap;   // guarded by mtx
 
     void say(const std::string& s) { if (log) log(s); }
     void notify() { if (changed) changed(); }
@@ -203,6 +200,20 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         std::function<void()> f;
         { std::lock_guard<std::mutex> lock(mtx); f = listsChanged; }
         if (f) f();
+    }
+
+    void fireSettingsChanged() {
+        std::function<void()> f;
+        { std::lock_guard<std::mutex> lock(mtx); f = settingsChanged; }
+        if (f) f();
+    }
+
+    // Tells one admin the settings they can change (never the join password)
+    void sendSettings(const std::shared_ptr<Client>& c) {
+        int mu;
+        bool canUpdate;
+        { std::lock_guard<std::mutex> lock(mtx); mu = maxUsers; canUpdate = static_cast<bool>(updateHandler); }
+        c->send("V\t" + std::to_string(mu) + "\t" + (canUpdate ? "1" : "0") + "\t" + TVC_VERSION);
     }
 
     // Finds a connected user by id; mtx must be held
@@ -260,15 +271,60 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         }
 
         // Everything below is for admins only
-        bool isCmd = line.rfind("KICK ", 0) == 0 || line.rfind("BAN ", 0) == 0 || line.rfind("FMUTE ", 0) == 0 || line.rfind("LOCK ", 0) == 0;
+        bool isCmd = line.rfind("KICK ", 0) == 0 || line.rfind("BAN ", 0) == 0 || line.rfind("FMUTE ", 0) == 0 || line.rfind("LOCK ", 0) == 0 ||
+                     line.rfind("MAXU ", 0) == 0 || line.rfind("JPW ", 0) == 0 || line == "SGET" || line == "SUPD";
         if (!isCmd) return;
         {
             std::lock_guard<std::mutex> lock(mtx);
-            if (!c->admin || !adminKeys.count(c->discordId)) {   // also false once the owner revoked it
+            if (!c->admin || !adminKeys.count(c->userId)) {   // also false once the owner revoked it
                 c->admin = false;
                 c->send("ERR NOT_ALLOWED");
                 return;
             }
+        }
+        if (line == "SGET") { sendSettings(c); return; }
+        if (line == "SUPD") {
+            std::function<void()> h;
+            { std::lock_guard<std::mutex> lock(mtx); h = updateHandler; }
+            if (!h) { c->send("ERR This server cannot be updated from here (it updates itself in another way)."); return; }
+            say(c->name + " asked the server to check for a new version");
+            h();
+            c->send("O\tThe server is checking for a new version. If there is one, it installs it and restarts: everyone reconnects in a moment.");
+            return;
+        }
+        if (line.rfind("MAXU ", 0) == 0) {
+            int n = std::atoi(line.c_str() + 5);
+            if (n < 1 || n > RelayServer::kHardMaxUsers) {
+                c->send("ERR The maximum number of users must be between 1 and " + std::to_string(RelayServer::kHardMaxUsers) + ".");
+                return;
+            }
+            { std::lock_guard<std::mutex> lock(mtx); maxUsers = n; }
+            say(c->name + " set the maximum number of users to " + std::to_string(n));
+            fireSettingsChanged();
+            sendSettings(c);
+            c->send("O\tMaximum number of users: " + std::to_string(n) + ". People who are already connected stay.");
+            notify();
+            return;
+        }
+        if (line.rfind("JPW ", 0) == 0) {
+            std::string pw = fromHexString(line.substr(4), 128);
+            bool printable = true;
+            for (unsigned char ch : pw) if (ch < 32 || ch == 127) printable = false;
+            std::string adminPw;
+            { std::lock_guard<std::mutex> lock(mtx); adminPw = adminPassword; }
+            if (!printable || pw.size() < kMinPasswordLength) {
+                c->send("ERR The join password needs at least " + std::to_string(kMinPasswordLength) + " characters.");
+                return;
+            }
+            if (!adminPw.empty() && sameSecret(adminPw, pw)) {
+                c->send("ERR The join password cannot be the same as the admin password.");
+                return;
+            }
+            { std::lock_guard<std::mutex> lock(mtx); password = pw; }
+            say(c->name + " changed the join password");
+            fireSettingsChanged();
+            c->send("O\tThe join password was changed. It applies to the next person who joins: people who are connected stay.");
+            return;
         }
         if (line.rfind("LOCK ", 0) == 0) {
             bool on = line.substr(5) == "1";
@@ -291,8 +347,8 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 t->forceMuted = sp2 != std::string::npos && rest.substr(sp2 + 1) == "1";
                 broadcast(presenceLine(*t), 0);
             } else if (cmd == "BAN") {
-                bannedKeys[t->discordId] = t->name;
-                bannedIps[t->discordId] = ipText(t->ip);
+                bannedKeys[t->userId] = t->name;
+                bannedIps[t->userId] = ipText(t->ip);
                 t->send("K\tban");   // tells the app not to reconnect by itself
                 cvcShutdownBoth(t->tcp);
             } else if (cmd == "KICK") {
@@ -498,7 +554,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
 
         auto c = std::make_shared<Client>();
         c->name = name;
-        c->discordId = userId;
+        c->userId = userId;
         c->admin = isAdmin;
         c->tcp = s;
         c->chan = chan;
@@ -510,7 +566,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
 
             // Same user joining again: drop the older session
             for (auto& kv : clients) {
-                if (kv.second->discordId == c->discordId) cvcShutdownBoth(kv.second->tcp);
+                if (kv.second->userId == c->userId) cvcShutdownBoth(kv.second->tcp);
             }
 
             c->id = nextId++;
@@ -521,9 +577,6 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(c->token));
             reply(std::string("OK ") + key + " " + std::to_string(c->id) + " " + tvccrypto::toHex(groupKey, sizeof(groupKey)) + " " + c->name);
             for (auto& kv : clients) reply(presenceLine(*kv.second));   // full list, including you
-            for (auto& kv : virtuals) {
-                reply("P\t" + std::to_string(kv.first) + "\t" + kv.second.name + "\t" + kv.second.discordId + "\t" + kv.second.avatar);
-            }
             reply(std::string("S\t") + (locked ? "1" : "0"));
             broadcast(presenceLine(*c), c->token);
             say(c->name + " joined (" + std::to_string(clients.size()) + " connected)");
@@ -624,18 +677,6 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 int body = n - kHeaderSize - kAudioCounterBytes;   // encrypted Opus + tag
                 if (body < kAudioTagBytes + 1 || body > kAudioTagBytes + kMaxOpusBytes) continue;
                 if (c.forceMuted) continue;   // muted for everybody by an admin
-                if (tap) {
-                    // Only for the Discord bridge: decrypt a copy for it. The packet itself goes on untouched.
-                    uint64_t counter;
-                    std::memcpy(&counter, buf + kHeaderSize, sizeof(counter));
-                    uint8_t nonce[tvccrypto::kNonceBytes];
-                    tvccrypto::audioNonce(c.id, counter, nonce);
-                    const uint8_t aad = kAudio;
-                    uint8_t opus[kMaxOpusBytes];
-                    if (groupAead.open(nonce, &aad, 1, reinterpret_cast<const uint8_t*>(buf) + kHeaderSize + kAudioCounterBytes,
-                                       static_cast<size_t>(body), opus))
-                        tap(c.id, opus, static_cast<size_t>(body - kAudioTagBytes));
-                }
                 // Stamp the real sender, hide the session key, forward to everyone else
                 h.senderId = c.id;
                 h.token = 0;
@@ -722,16 +763,17 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
     impl->listener = l;
     impl->log = log_;
     impl->changed = changed_;
-    impl->tap = tap_;
     impl->password = password_;
     impl->adminPassword = adminPassword_;
     impl->minClientVersion = minVersion_;
     impl->listsChanged = listsChanged_;
+    impl->settingsChanged = settingsChanged_;
+    impl->updateHandler = updateHandler_;
     impl->locked = locked_;
     impl->maxUsers = maxUsers_;
     for (auto& e : admins_) impl->adminKeys[e.userId] = e.name;
     for (auto& e : bans_) { impl->bannedKeys[e.userId] = e.name; if (!e.ip.empty()) impl->bannedIps[e.userId] = e.ip; }
-    if (!tvccrypto::randomBytes(impl->groupKey, sizeof(impl->groupKey)) || !impl->groupAead.setKey(impl->groupKey))
+    if (!tvccrypto::randomBytes(impl->groupKey, sizeof(impl->groupKey)))
         return fail("Could not set up encryption.", u, l);
     impl->running = true;
     impl->udpThread = std::thread([impl] { impl->udpLoop(); });
@@ -750,8 +792,6 @@ void RelayServer::stop() {
     s->running = false;
     {
         std::lock_guard<std::mutex> lock(s->mtx);
-        s->tap = nullptr;
-        s->virtuals.clear();
     }
     cvcCloseSocket(s->udp);        // wakes the audio thread
     cvcCloseSocket(s->listener);   // wakes the accept thread
@@ -762,7 +802,7 @@ void RelayServer::stop() {
     if (s->udpThread.joinable()) s->udpThread.join();
     if (s->tcpThread.joinable()) s->tcpThread.join();
 
-    // Connection threads finish by themselves; a login check with Discord can take a few seconds
+    // Connection threads finish by themselves
     for (int i = 0; i < 300 && s->connections > 0; ++i) cvcSleepMs(10);
 
     s->say("Server stopped");
@@ -780,7 +820,7 @@ std::vector<RelayServer::ClientInfo> RelayServer::clients() const {
         ClientInfo ci;
         ci.id = kv.second->id;
         ci.name = kv.second->name;
-        ci.userId = kv.second->discordId;
+        ci.userId = kv.second->userId;
         ci.admin = kv.second->admin;
         ci.forceMuted = kv.second->forceMuted;
         ci.pingMs = kv.second->ping;
@@ -798,54 +838,6 @@ std::vector<RelayServer::ClientInfo> RelayServer::clients() const {
         out.push_back(ci);
     }
     return out;
-}
-
-uint32_t RelayServer::addVirtualPlayer(const std::string& name, const std::string& discordId, const std::string& avatar) {
-    if (!p_ || !p_->running) return 0;
-    std::lock_guard<std::mutex> lock(p_->mtx);
-    uint32_t id = p_->nextId++;
-    Impl::Virtual v;
-    v.name = dh::cleanName(name);
-    if (v.name.empty()) v.name = "Discord user";
-    v.discordId = dh::onlySafeChars(discordId) ? discordId : "";
-    (void)avatar;   // Discord pictures are not used any more: the user list shows initials for them
-    v.avatar = "";
-    p_->broadcast("P\t" + std::to_string(id) + "\t" + v.name + "\t" + v.discordId + "\t" + v.avatar, 0);
-    p_->virtuals[id] = v;
-    return id;
-}
-
-void RelayServer::removeVirtualPlayer(uint32_t id) {
-    if (!p_) return;
-    std::lock_guard<std::mutex> lock(p_->mtx);
-    if (p_->virtuals.erase(id)) p_->broadcast("Q\t" + std::to_string(id), 0);
-}
-
-void RelayServer::injectAudio(uint32_t id, const uint8_t* opus, size_t length) {
-    if (!p_ || !p_->running || length == 0 || length > static_cast<size_t>(kMaxOpusBytes)) return;
-    char buf[kMaxPacketSize];
-    std::lock_guard<std::mutex> lock(p_->mtx);
-    auto it = p_->virtuals.find(id);
-    if (it == p_->virtuals.end()) return;
-    PacketHeader h{};
-    h.magic = kMagic;
-    h.type = kAudio;
-    h.seq = it->second.seq++;
-    h.senderId = id;
-    h.token = 0;
-    std::memcpy(buf, &h, sizeof(h));
-    uint64_t counter = ++it->second.ctr;
-    std::memcpy(buf + sizeof(h), &counter, sizeof(counter));
-    uint8_t nonce[tvccrypto::kNonceBytes];
-    tvccrypto::audioNonce(id, counter, nonce);
-    const uint8_t aad = kAudio;
-    if (!p_->groupAead.seal(nonce, &aad, 1, opus, length, reinterpret_cast<uint8_t*>(buf) + sizeof(h) + kAudioCounterBytes)) return;
-    int n = static_cast<int>(sizeof(h) + kAudioCounterBytes + length + kAudioTagBytes);
-    for (auto& kv : p_->clients) {
-        Client& o = *kv.second;
-        if (!o.hasUdp) continue;
-        sendto(p_->udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&o.udp), sizeof(o.udp));
-    }
 }
 
 void RelayServer::setPassword(const std::string& pw) {
@@ -926,7 +918,7 @@ void RelayServer::revokeAdmin(const std::string& userId) {
         std::lock_guard<std::mutex> lock(p_->mtx);
         p_->adminKeys.erase(userId);
         for (auto& kv : p_->clients) {
-            if (kv.second->discordId == userId && kv.second->admin) {
+            if (kv.second->userId == userId && kv.second->admin) {
                 kv.second->admin = false;
                 p_->broadcast(presenceLine(*kv.second), 0);
             }
@@ -952,8 +944,8 @@ void RelayServer::ban(uint32_t id) {
         auto t = p_->findById(id);
         if (!t) return;
         name = t->name;
-        p_->bannedKeys[t->discordId] = t->name;
-        p_->bannedIps[t->discordId] = ipText(t->ip);
+        p_->bannedKeys[t->userId] = t->name;
+        p_->bannedIps[t->userId] = ipText(t->ip);
         t->send("K\tban");
         cvcShutdownBoth(t->tcp);
     }
@@ -977,6 +969,26 @@ void RelayServer::setMaxUsers(int n) {
     p_->maxUsers = n;
 }
 
+std::string RelayServer::password() const {
+    if (!p_) return password_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    return p_->password;
+}
+
+void RelayServer::setSettingsChangedNotifier(std::function<void()> notify) {
+    settingsChanged_ = notify;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->settingsChanged = std::move(notify);
+}
+
+void RelayServer::setUpdateHandler(std::function<void()> handler) {
+    updateHandler_ = handler;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->updateHandler = std::move(handler);
+}
+
 int RelayServer::maxUsers() const {
     if (!p_) return maxUsers_;
     std::lock_guard<std::mutex> lock(p_->mtx);
@@ -987,13 +999,6 @@ bool RelayServer::locked() const {
     if (!p_) return locked_;
     std::lock_guard<std::mutex> lock(p_->mtx);
     return p_->locked;
-}
-
-void RelayServer::setAudioTap(AudioTap t) {
-    tap_ = t;
-    if (!p_) return;
-    std::lock_guard<std::mutex> lock(p_->mtx);
-    p_->tap = std::move(t);
 }
 
 void RelayServer::kick(uint32_t id) {

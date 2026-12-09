@@ -186,6 +186,23 @@ int main(int argc, char** argv) {
         maxUsers = RelayServer::kDefaultMaxUsers;
     }
 
+    // Settings an admin changed from the client (max users, join password) are kept in settings.txt and win over the
+    // environment variables above. Delete that file to go back to the values in the compose file.
+    {
+        std::istringstream in(readAll(path("settings.txt")));
+        std::string ln;
+        while (std::getline(in, ln)) {
+            while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
+            if (ln.rfind("maxusers=", 0) == 0) {
+                int n = std::atoi(ln.c_str() + 9);
+                if (n >= 1 && n <= RelayServer::kHardMaxUsers) maxUsers = n;
+            } else if (ln.rfind("password=", 0) == 0) {
+                std::string pw = ln.substr(9);
+                if (pw.size() >= kMinPasswordLength && pw != adminPassword) password = pw;
+            }
+        }
+    }
+
     setvbuf(stdout, nullptr, _IOLBF, 0);
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
@@ -226,6 +243,12 @@ int main(int argc, char** argv) {
         bansMtime = mtimeOf(path("bans.txt"));
     };
     server.setListsChangedNotifier(saveLists);
+    server.setSettingsChangedNotifier([&] {   // an admin changed the max users or the join password from a client
+        std::lock_guard<std::mutex> l(fileMtx);
+        writeAtomic(path("settings.txt"), "maxusers=" + std::to_string(server.maxUsers()) + "\npassword=" + server.password() + "\n");
+        chmod(path("settings.txt").c_str(), 0600);
+    });
+    // (no update handler: the Docker server updates itself through Watchtower, so admins are told that)
 
     std::string err;
     if (!server.start(static_cast<uint16_t>(port), env("CVC_ECHO") == "1", err)) {

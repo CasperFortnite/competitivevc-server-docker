@@ -1,4 +1,4 @@
-// Competitive VC - text helpers shared by the server (all platforms) and the Discord code.
+// Competitive VC - text helpers shared by the server (all platforms) and the app.
 
 #include "textutil.h"
 

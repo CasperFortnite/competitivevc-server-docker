@@ -25,6 +25,7 @@
 //   GETPIC <hash>                 ask for a picture I saw in a P line (answered with an I line)
 //   Admin only (answered with "ERR NOT_ALLOWED" otherwise; admins cannot act on other admins):
 //   KICK <id>   BAN <id> (bans the identity key and the IP address)   FMUTE <id> <0|1> (mute for everyone)   LOCK <0|1> (nobody new can join)
+//   SGET (asks for the server settings)   MAXU <n> (max users, 1-32)   JPW <hex> (new join password, UTF-8 as hex)   SUPD (check for a server update)
 // TCP, server -> client:
 //   ERR <message>                ("ERR WRONG_PASSWORD" = the server password was wrong, "ERR NOT_ALLOWED",
 //                                 "ERR ADMIN_GRANTED" = the password in JOIN2 was the admin password: the server now
@@ -34,6 +35,8 @@
 //   L<TAB>id<TAB>pingMs                                 (that user's ping to the server changed)
 //   Q<TAB>id                                            (a user left)
 //   S<TAB>0|1                                           (the server is locked / open)
+//   V<TAB>maxUsers<TAB>canUpdate 0|1<TAB>serverVersion  (answer to SGET, admins only)
+//   O<TAB>text                                          (a short "done" message for an admin)
 //   I<TAB>hash<TAB>hex                                  (a profile picture)
 // Video (optional camera): UDP packets of type kVideo, encrypted like audio. A client only receives video after
 // it sent "VID 1" on the control connection ("VID 0" = stop). Each packet carries one piece of a H.264 frame:
@@ -51,8 +54,6 @@ constexpr int kMaxOpusBytes = 800;   // max encoded bytes per frame (room for th
 constexpr uint16_t kDefaultPort = 40000;
 constexpr uint32_t kMagic = 0x32435654;   // "TVC2": old clients are ignored
 
-// Discord application (used only by the server's Discord bridge; clients never log in with Discord)
-#define TVC_DISCORD_CLIENT_ID "1579666321216639049"
 
 enum PacketType : uint8_t {
     kHello = 1,   // client -> server: "I'm here" (also keeps the NAT hole open)

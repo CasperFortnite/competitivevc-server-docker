@@ -70,10 +70,18 @@ public:
     bool locked() const;
     // How many people can be connected at once (1-32, default 8). Works while running; people who are
     // already connected are not removed when it is lowered, new ones are refused until there is room.
-    // Players from the Discord bridge are not counted.
     static constexpr int kDefaultMaxUsers = 8, kHardMaxUsers = 32;
     void setMaxUsers(int n);
     int maxUsers() const;
+
+    // --- Settings an admin can change from the client (max users, join password, update the server) ---
+    std::string password() const;   // the join password in use
+    // Called (from a background thread) after an admin changed the max users or the join password, so the
+    // window / the config can save the new values (read them with maxUsers() and password()).
+    void setSettingsChangedNotifier(std::function<void()> notify);
+    // Called (from a background thread) when an admin asks the server to check for a new version and install it.
+    // Not set = this server cannot update itself from here (the admin is told so).
+    void setUpdateHandler(std::function<void()> handler);
 
     // Opens UDP + TCP on the port. On failure returns false and fills 'error'.
     bool start(uint16_t port, bool echo, std::string& error);
@@ -88,28 +96,16 @@ public:
     // Disconnects one user (they can join again).
     void kick(uint32_t id);
 
-    // --- Hooks for the Discord bridge -------------------------------------------------
-    // A virtual player appears in everybody's player list like a normal player, but has no
-    // connection: whoever owns it (the bridge) feeds its audio with injectAudio().
-    // They are removed automatically when the server stops. Returns 0 if not running.
-    uint32_t addVirtualPlayer(const std::string& name, const std::string& discordId, const std::string& avatar);
-    void removeVirtualPlayer(uint32_t id);
-    // Sends one Opus frame (20 ms) as coming from a virtual player to every connected player.
-    void injectAudio(uint32_t virtualId, const uint8_t* opus, size_t length);
-    // Gets a copy of every audio frame sent by real players (never the virtual ones).
-    // Called on the network thread: it must return quickly. Pass an empty function to remove.
-    using AudioTap = std::function<void(uint32_t senderId, const uint8_t* opus, size_t length)>;
-    void setAudioTap(AudioTap tap);
-
 private:
     struct Impl;
     std::shared_ptr<Impl> p_;
     std::function<void(const std::string&)> log_;
     std::function<void()> changed_;
-    AudioTap tap_;
     std::string password_, adminPassword_, minVersion_;
     std::vector<KeyEntry> admins_, bans_;
     std::function<void()> listsChanged_;
+    std::function<void()> settingsChanged_;
+    std::function<void()> updateHandler_;
     bool locked_ = false;
     int maxUsers_ = kDefaultMaxUsers;
 };
