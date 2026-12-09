@@ -34,7 +34,6 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr int kMaxClients = 32;
 constexpr int kMaxConnections = 64;
 constexpr int kMaxFailures = 5;   // wrong passwords from one address before it is locked out for 10 minutes
 
@@ -172,6 +171,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     std::map<std::string, std::string> bannedKeys;  // identity id -> name, guarded by mtx
     std::map<std::string, std::string> bannedIps;   // identity id -> IP address it was banned from, guarded by mtx
     bool locked = false;        // guarded by mtx
+    int maxUsers = RelayServer::kDefaultMaxUsers;   // guarded by mtx
     std::string minClientVersion;   // guarded by mtx; clients older than this are refused
     std::function<void()> listsChanged;   // guarded by mtx (copied before calling)
     // Wrong-password tracking per IP address (guarded by mtx)
@@ -506,7 +506,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
 
         {
             std::lock_guard<std::mutex> lock(mtx);
-            if (clients.size() >= kMaxClients) { reply("ERR The server is full."); return; }
+            if (clients.size() >= static_cast<size_t>(maxUsers)) { reply("ERR The server is full."); return; }
 
             // Same user joining again: drop the older session
             for (auto& kv : clients) {
@@ -723,6 +723,7 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
     impl->minClientVersion = minVersion_;
     impl->listsChanged = listsChanged_;
     impl->locked = locked_;
+    impl->maxUsers = maxUsers_;
     for (auto& e : admins_) impl->adminKeys[e.userId] = e.name;
     for (auto& e : bans_) { impl->bannedKeys[e.userId] = e.name; if (!e.ip.empty()) impl->bannedIps[e.userId] = e.ip; }
     if (!tvccrypto::randomBytes(impl->groupKey, sizeof(impl->groupKey)) || !impl->groupAead.setKey(impl->groupKey))
@@ -961,6 +962,20 @@ void RelayServer::setLocked(bool on) {
     std::lock_guard<std::mutex> lock(p_->mtx);
     p_->locked = on;
     p_->broadcast(std::string("S\t") + (on ? "1" : "0"), 0);
+}
+
+void RelayServer::setMaxUsers(int n) {
+    n = std::max(1, std::min(kHardMaxUsers, n));
+    maxUsers_ = n;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->maxUsers = n;
+}
+
+int RelayServer::maxUsers() const {
+    if (!p_) return maxUsers_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    return p_->maxUsers;
 }
 
 bool RelayServer::locked() const {

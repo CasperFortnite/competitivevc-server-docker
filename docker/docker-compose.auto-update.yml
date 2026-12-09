@@ -10,6 +10,7 @@ services:
       CVC_PASSWORD: "change-me-please"        # join password, at least 6 characters
       CVC_ADMIN_PASSWORD: "change-me-too-8+"  # optional; type it as the password to become admin
       CVC_PORT: "40000"
+      CVC_MAX_USERS: "8"                      # how many people can be connected at once (1-32)
     volumes:
       - ./data:/data
 

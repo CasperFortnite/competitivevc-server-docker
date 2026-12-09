@@ -68,6 +68,12 @@ public:
     void ban(uint32_t id);
     void setLocked(bool on);   // nobody new can join (admins still can)
     bool locked() const;
+    // How many people can be connected at once (1-32, default 8). Works while running; people who are
+    // already connected are not removed when it is lowered, new ones are refused until there is room.
+    // Players from the Discord bridge are not counted.
+    static constexpr int kDefaultMaxUsers = 8, kHardMaxUsers = 32;
+    void setMaxUsers(int n);
+    int maxUsers() const;
 
     // Opens UDP + TCP on the port. On failure returns false and fills 'error'.
     bool start(uint16_t port, bool echo, std::string& error);
@@ -105,4 +111,5 @@ private:
     std::vector<KeyEntry> admins_, bans_;
     std::function<void()> listsChanged_;
     bool locked_ = false;
+    int maxUsers_ = kDefaultMaxUsers;
 };

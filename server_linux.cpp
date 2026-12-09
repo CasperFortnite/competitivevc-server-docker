@@ -11,6 +11,7 @@
 //   CVC_ADMIN_PASSWORD  typed instead of the join password it makes a user an admin; at least 8 characters,
 //                       different from CVC_PASSWORD (optional)
 //   CVC_PORT            default 40000 (TCP and UDP)
+//   CVC_MAX_USERS       how many people can be connected at once, 1-32 (default 8)
 //   CVC_DATA            folder for admins, bans and status (default /data: mount a volume there)
 //   CVC_ECHO            1 = send your own audio back (for testing)
 //
@@ -115,7 +116,8 @@ std::string duration(long long s) {
 
 std::string statusText(RelayServer& server) {
     auto clients = server.clients();
-    std::string t = "Competitive VC server " TVC_VERSION " - " + std::to_string(clients.size()) + " connected" +
+    std::string t = "Competitive VC server " TVC_VERSION " - " + std::to_string(clients.size()) + " of " +
+                    std::to_string(server.maxUsers()) + " connected" +
                     (server.locked() ? " (locked)" : "") + "\n";
     static const char* q[] = {"Normal (32 kbit/s)", "High (48 kbit/s)", "Max (64 kbit/s)"};
     for (const auto& c : clients) {
@@ -178,6 +180,12 @@ int main(int argc, char** argv) {
     int port = std::atoi(env("CVC_PORT", "40000").c_str());
     if (port < 1 || port > 65535) { std::fprintf(stderr, "CVC_PORT must be 1-65535.\n"); return 2; }
 
+    int maxUsers = std::atoi(env("CVC_MAX_USERS", "8").c_str());
+    if (maxUsers < 1 || maxUsers > RelayServer::kHardMaxUsers) {
+        std::fprintf(stderr, "CVC_MAX_USERS must be 1-%d: using 8.\n", RelayServer::kHardMaxUsers);
+        maxUsers = RelayServer::kDefaultMaxUsers;
+    }
+
     setvbuf(stdout, nullptr, _IOLBF, 0);
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
@@ -201,6 +209,7 @@ int main(int argc, char** argv) {
     }
     server.setIpSalt(salt);
 
+    server.setMaxUsers(maxUsers);
     server.setPassword(password);
     server.setAdminPassword(adminPassword);
     server.setMinClientVersion(TVC_VERSION);   // everyone must run at least this server's own version
@@ -224,8 +233,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     saveLists();
-    std::printf("%s  Competitive VC server %s is running. Admin by password: %s.\n", timestamp().c_str(), TVC_VERSION,
-                adminPassword.empty() ? "off" : "on");
+    std::printf("%s  Competitive VC server %s is running. Max users: %d. Admin by password: %s.\n", timestamp().c_str(), TVC_VERSION,
+                maxUsers, adminPassword.empty() ? "off" : "on");
 
     std::string lastStatus;
     while (!g_stop) {
