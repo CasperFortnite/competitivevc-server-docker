@@ -137,7 +137,7 @@ std::string statusText(RelayServer& server) {
 // ---- command line helpers (they edit the files; the running server notices) ----
 int printList(const char* file, bool bans) {
     auto list = loadList(file);
-    if (list.empty()) std::printf("%s\n", bans ? "Nobody is banned." : "There are no admins.");
+    if (list.empty()) std::printf("%s\n", bans ? "Nobody is banned." : (std::string(file) == "casters.txt" ? "There are no casters." : "There are no admins."));
     for (const auto& e : list) std::printf("%s  %s%s\n", e.userId.substr(0, 8).c_str(), e.name.c_str(), (bans && !e.ip.empty()) ? "  (address banned too)" : "");
     return 0;
 }
@@ -167,9 +167,11 @@ int main(int argc, char** argv) {
     if (cmd == "status") { std::fputs(readAll(path("status.txt")).c_str(), stdout); return 0; }
     if (cmd == "admins") return printList("admins.txt", false);
     if (cmd == "bans") return printList("bans.txt", true);
+    if (cmd == "casters") return printList("casters.txt", false);
+    if (cmd == "uncaster" && argc > 2) return removeFrom("casters.txt", argv[2], "Caster role removed");
     if (cmd == "revoke" && argc > 2) return removeFrom("admins.txt", argv[2], "Admin rights removed");
     if (cmd == "unban" && argc > 2) return removeFrom("bans.txt", argv[2], "Ban lifted");
-    if (cmd != "run") { std::fprintf(stderr, "Usage: cvc-server [run|status|admins|bans|revoke <id>|unban <id>]\n"); return 1; }
+    if (cmd != "run") { std::fprintf(stderr, "Usage: cvc-server [run|status|admins|bans|casters|revoke <id>|unban <id>|uncaster <id>]\n"); return 1; }
 
     std::string password = env("CVC_PASSWORD"), adminPassword = env("CVC_ADMIN_PASSWORD");
     if (password.size() < kMinPasswordLength) {
@@ -255,13 +257,16 @@ int main(int argc, char** argv) {
     server.setIcon(readAll(path("icon.jpg")));   // the server icon (an admin can change it from a client; you can also replace this file)
     server.setAdmins(loadList("admins.txt"));
     server.setBans(loadList("bans.txt"));
+    server.setCasters(loadList("casters.txt"));
 
-    std::atomic<long long> adminsMtime{0}, bansMtime{0};
+    std::atomic<long long> adminsMtime{0}, bansMtime{0}, castersMtime{0};
     std::mutex fileMtx;
     auto saveLists = [&] {
         std::lock_guard<std::mutex> l(fileMtx);
         writeAtomic(path("admins.txt"), listText(server.admins()));
         writeAtomic(path("bans.txt"), listText(server.bans()));
+        writeAtomic(path("casters.txt"), listText(server.casters()));
+        castersMtime = mtimeOf(path("casters.txt"));
         adminsMtime = mtimeOf(path("admins.txt"));
         bansMtime = mtimeOf(path("bans.txt"));
     };
@@ -310,6 +315,10 @@ int main(int argc, char** argv) {
                     for (const auto& w : want) if (w.userId == cur.userId) keep = true;
                     if (!keep) { fileMtx.unlock(); server.revokeAdmin(cur.userId); fileMtx.lock(); }
                 }
+            }
+            if (mtimeOf(path("casters.txt")) != castersMtime) {   // cvc-server uncaster <id> removed someone
+                castersMtime = mtimeOf(path("casters.txt"));
+                server.setCasters(loadList("casters.txt"));
             }
             if (mtimeOf(path("bans.txt")) != bansMtime) {
                 bansMtime = mtimeOf(path("bans.txt"));

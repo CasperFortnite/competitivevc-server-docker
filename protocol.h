@@ -31,11 +31,13 @@
 //                                 "ERR ADMIN_GRANTED" = the password in JOIN2 was the admin password: the server now
 //                                 remembers this identity as an admin and closes the connection; join again with the normal password)
 //   P<TAB>id<TAB>name<TAB>userId<TAB>pictureHash[<TAB>pingMs[<TAB>flags]]   (a user is here / changed;
-//                                 flags: bit 0 = admin, bit 1 = muted by an admin, bit 2 = mic muted, bit 3 = deafened)
+//                                 flags: bit 0 = admin, bit 1 = muted by an admin, bit 2 = mic muted, bit 3 = deafened, bit 4 = caster)
 //   L<TAB>id<TAB>pingMs                                 (that user's ping to the server changed)
 //   Q<TAB>id                                            (a user left)
 //   S<TAB>0|1                                           (the server is locked / open)
 //   V<TAB>maxUsers<TAB>canUpdate 0|1<TAB>serverVersion<TAB>tournamentMode 0|1<TAB>videoAllowed 0|1  (answer to SGET, admins only)
+//   FEED 1|0 (client -> server)                         (a caster asks for the clean feeds of the players; ignored for non-casters)
+//   CASTER <id> 1|0 (admin -> server)                   (give / take the caster role; the user's P line then shows flag bit 4)
 //   VP<TAB>0|1                                          (video is allowed / switched off by an admin; sent on join only when off)
 //   O<TAB>text                                          (a short "done" message for an admin)
 //   I<TAB>hash<TAB>hex                                  (a profile picture)
@@ -64,6 +66,11 @@ enum PacketType : uint8_t {
     kPong  = 5,
     kVideo = 6    // one piece of a camera or screen frame (see the video notes at the top)
 };
+
+// Clean feeds (tournaments): a player can mark a video packet by setting these bits in the header's seq field.
+// The server then also forwards it to casters that asked for feeds ("FEED 1"), and with kVideoCastersOnly to nobody else.
+constexpr uint16_t kVideoFeed = 1;          // also send this video to the casters
+constexpr uint16_t kVideoCastersOnly = 2;   // only the casters get it (other players do not see this person's camera/screen)
 
 #pragma pack(push, 1)
 struct PacketHeader {

@@ -119,6 +119,8 @@ struct Client {
     sockaddr_in udp{};
     bool hasUdp = false;
     bool wantsVideo = false;   // sent "VID 1": forward camera video to this client
+    bool caster = false;       // a caster (marked by an admin; later also by a paid licence): may receive clean feeds
+    bool wantsFeed = false;    // a caster that sent "FEED 1": forward the clean feeds of the players to this client
     Clock::time_point joined = Clock::now();
     std::shared_ptr<tvccrypto::SecureStream> chan;   // the encrypted control connection
     Bucket audioB, videoB, miscB, ctlB;              // flood limits (see the constants at the top)
@@ -135,7 +137,7 @@ struct Client {
 };
 
 std::string presenceLine(const Client& c) {
-    int flags = (c.admin ? 1 : 0) | (c.forceMuted ? 2 : 0) | ((c.selfState & 1) ? 4 : 0) | ((c.selfState & 2) ? 8 : 0);
+    int flags = (c.admin ? 1 : 0) | (c.caster ? 16 : 0) | (c.forceMuted ? 2 : 0) | ((c.selfState & 1) ? 4 : 0) | ((c.selfState & 2) ? 8 : 0);
     return "P\t" + std::to_string(c.id) + "\t" + c.name + "\t" + c.userId + "\t" + c.avatar + "\t" + std::to_string(c.ping) +
            "\t" + std::to_string(flags);
 }
@@ -215,6 +217,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     std::string password;       // guarded by mtx; the join password (mandatory)
     std::string adminPassword;  // guarded by mtx; empty = nobody can become admin
     std::map<std::string, std::string> adminKeys;   // identity id -> name, guarded by mtx
+    std::map<std::string, std::string> casterKeys;  // identity id -> name of the casters, guarded by mtx
     std::map<std::string, std::string> bannedKeys;  // identity id -> name, guarded by mtx
     std::map<std::string, std::string> bannedIps;   // identity id -> IP address it was banned from, guarded by mtx
     bool locked = false;        // guarded by mtx
@@ -334,7 +337,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         // Everything below is for admins only
         bool isCmd = line.rfind("KICK ", 0) == 0 || line.rfind("BAN ", 0) == 0 || line.rfind("FMUTE ", 0) == 0 || line.rfind("LOCK ", 0) == 0 ||
                      line.rfind("MAXU ", 0) == 0 || line.rfind("JPW ", 0) == 0 || line == "SGET" || line == "SUPD" ||
-                     line == "ICON" || line.rfind("ICON ", 0) == 0 || line.rfind("VIDEO ", 0) == 0;
+                     line == "ICON" || line.rfind("ICON ", 0) == 0 || line.rfind("VIDEO ", 0) == 0 || line.rfind("CASTER ", 0) == 0;
         if (!isCmd) return;
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -422,6 +425,26 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             bool on = line.substr(5) == "1";
             { std::lock_guard<std::mutex> lock(mtx); locked = on; broadcast(std::string("S\t") + (on ? "1" : "0"), 0); }
             sayAdmin(*c, c->name + (on ? " locked the server" : " opened the server"));
+            notify();
+            return;
+        }
+        if (line.rfind("CASTER ", 0) == 0) {   // CASTER <user id> 0|1: give or take the caster role (anyone, admins too)
+            unsigned long id = 0;
+            int on = 0;
+            if (std::sscanf(line.c_str() + 7, "%lu %d", &id, &on) != 2) return;
+            std::string who;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                auto t = findById(static_cast<uint32_t>(id));
+                if (!t) { c->send("ERR NOT_ALLOWED"); return; }
+                t->caster = on != 0;
+                if (on) casterKeys[t->userId] = t->name; else { casterKeys.erase(t->userId); t->wantsFeed = false; }
+                who = t->name + " (id " + t->userId.substr(0, 8) + ")";
+                broadcast(presenceLine(*t), 0);
+            }
+            sayAdmin(*c, c->name + (on ? " made " : " removed the caster role from ") + who + (on ? " a caster" : ""));
+            fireListsChanged();
+            c->send(std::string("O\t") + (on ? "That user is now a caster and can receive clean feeds." : "That user is no longer a caster."));
             notify();
             return;
         }
@@ -668,6 +691,10 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         c->name = name;
         c->userId = userId;
         c->admin = isAdmin;
+        {   // a caster: marked by an admin (kept by identity key). A paid licence will be another way in, later.
+            std::lock_guard<std::mutex> lock(mtx);
+            c->caster = casterKeys.count(userId) != 0;
+        }
         c->tcp = s;
         c->chan = chan;
         c->ip = peer.sin_addr;
@@ -721,6 +748,10 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             if (line == "VID 1" || line == "VID 0") {
                 std::lock_guard<std::mutex> lock(mtx);
                 if (clients.count(c->token)) c->wantsVideo = (line == "VID 1");
+            }
+            if (line == "FEED 1" || line == "FEED 0") {   // only casters can ask for the clean feeds
+                std::lock_guard<std::mutex> lock(mtx);
+                if (clients.count(c->token)) c->wantsFeed = (line == "FEED 1") && c->caster;
             }
             handleCommand(c, line, peer.sin_addr.s_addr);
             if (line.rfind("RTT ", 0) == 0) {
@@ -850,12 +881,19 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 if (!allowVideo) continue;   // an admin switched video off
                 int body = n - kHeaderSize - kAudioCounterBytes;
                 if (body < kAudioTagBytes + kVideoHeaderBytes + 1 || body > kAudioTagBytes + kVideoHeaderBytes + kMaxVideoChunk) continue;
+                // The sender can mark a video packet (in the header's seq field): bit 0 = also give it to the casters as a
+                // clean feed, bit 1 = ONLY the casters (other players do not get it). Only real casters ever get a feed.
+                const bool feed = (h.seq & kVideoFeed) != 0, casterOnly = (h.seq & kVideoCastersOnly) != 0;
+                h.seq = 0;
                 h.senderId = c.id;
                 h.token = 0;
                 std::memcpy(buf, &h, sizeof(h));
                 for (auto& kv : clients) {
                     Client& o = *kv.second;
-                    if (!o.hasUdp || !o.wantsVideo || &o == &c) continue;
+                    if (!o.hasUdp || &o == &c) continue;
+                    const bool asFeed = o.caster && o.wantsFeed && (feed || casterOnly);
+                    const bool normal = o.wantsVideo && !casterOnly;
+                    if (!asFeed && !normal) continue;
                     sendto(udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&o.udp), sizeof(o.udp));
                 }
             } else if (h.type == kAudio) {
@@ -972,6 +1010,7 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
         fingerprint_ = serverkey::hashHex(impl->serverIdPub);
     }
     for (auto& e : admins_) impl->adminKeys[e.userId] = e.name;
+    for (auto& e : casters_) impl->casterKeys[e.userId] = e.name;
     for (auto& e : bans_) { impl->bannedKeys[e.userId] = e.name; if (!e.ip.empty()) impl->bannedIps[e.userId] = e.ip; }
     if (!tvccrypto::randomBytes(impl->groupKey, sizeof(impl->groupKey)))
         return fail("Could not set up encryption.", u, l);
@@ -1072,6 +1111,22 @@ void RelayServer::setAdmins(const std::vector<KeyEntry>& list) {
     std::lock_guard<std::mutex> lock(p_->mtx);
     p_->adminKeys.clear();
     for (auto& e : list) p_->adminKeys[e.userId] = e.name;
+}
+
+void RelayServer::setCasters(const std::vector<KeyEntry>& list) {
+    casters_ = list;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->casterKeys.clear();
+    for (auto& e : list) p_->casterKeys[e.userId] = e.name;
+}
+
+std::vector<RelayServer::KeyEntry> RelayServer::casters() const {
+    if (!p_) return casters_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    std::vector<KeyEntry> out;
+    for (auto& kv : p_->casterKeys) out.push_back({kv.first, kv.second});
+    return out;
 }
 
 void RelayServer::setBans(const std::vector<KeyEntry>& list) {

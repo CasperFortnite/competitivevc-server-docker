@@ -67,6 +67,10 @@ public:
     // Admin and ban lists (loaded from / saved to the server settings by the window).
     void setAdmins(const std::vector<KeyEntry>& list);
     void setBans(const std::vector<KeyEntry>& list);
+    // Casters: people (by identity key) who may receive the clean feeds that players share in tournaments. An admin gives
+    // the role from the client; it is saved with the other lists. (A paid licence will be a second way, later.)
+    void setCasters(const std::vector<KeyEntry>& list);
+    std::vector<KeyEntry> casters() const;
     std::vector<KeyEntry> admins() const;
     std::vector<KeyEntry> bans() const;
     // Called (from a background thread) when the admin or ban list changed, so it can be saved.
@@ -132,7 +136,7 @@ private:
     std::function<void(const std::string&)> log_, auditLog_;
     std::function<void()> changed_;
     std::string password_, adminPassword_, minVersion_, icon_;
-    std::vector<KeyEntry> admins_, bans_;
+    std::vector<KeyEntry> admins_, bans_, casters_;
     std::function<void()> listsChanged_;
     std::function<void()> settingsChanged_;
     std::function<void()> updateHandler_;
