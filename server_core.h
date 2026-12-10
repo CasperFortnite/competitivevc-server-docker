@@ -79,6 +79,11 @@ public:
     void setMaxUsers(int n);
     int maxUsers() const;
 
+    // Video (camera and screen share) allowed on this server. Default yes. When switched off the server drops all video
+    // packets and tells every client (they stop their camera / share). Admins can change it from the client.
+    void setAllowVideo(bool on);
+    bool allowVideo() const;
+
     // The server icon: a small picture (64x64 JPEG, at most 3600 bytes) that every client shows next to the server.
     // Admins change it from the client; the settings-changed notifier below is called, then read it with icon() to save it.
     // An empty string removes it. Anything that is not a small JPEG/PNG is ignored.
@@ -123,4 +128,5 @@ private:
     bool tournament_ = false;
     bool locked_ = false;
     int maxUsers_ = kDefaultMaxUsers;
+    bool allowVideo_ = true;
 };

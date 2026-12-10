@@ -182,6 +182,7 @@ int main(int argc, char** argv) {
     int port = std::atoi(env("CVC_PORT", "40000").c_str());
     if (port < 1 || port > 65535) { std::fprintf(stderr, "CVC_PORT must be 1-65535.\n"); return 2; }
 
+    bool allowVideo = true;   // an admin can switch video off from the client (kept in settings.txt)
     int maxUsers = std::atoi(env("CVC_MAX_USERS", "8").c_str());
     if (maxUsers < 1 || maxUsers > RelayServer::kHardMaxUsers) {
         std::fprintf(stderr, "CVC_MAX_USERS must be 1-%d: using 8.\n", RelayServer::kHardMaxUsers);
@@ -198,6 +199,8 @@ int main(int argc, char** argv) {
             if (ln.rfind("maxusers=", 0) == 0) {
                 int n = std::atoi(ln.c_str() + 9);
                 if (n >= 1 && n <= RelayServer::kHardMaxUsers) maxUsers = n;
+            } else if (ln.rfind("video=", 0) == 0) {
+                allowVideo = ln.substr(6) != "0";
             } else if (ln.rfind("password=", 0) == 0) {
                 std::string pw = ln.substr(9);
                 if (pw.size() >= kMinPasswordLength && pw != adminPassword) password = pw;
@@ -230,6 +233,7 @@ int main(int argc, char** argv) {
 
     server.setTournamentMode(env("CVC_TOURNAMENT") == "1");
     server.setMaxUsers(maxUsers);
+    server.setAllowVideo(allowVideo);
     server.setPassword(password);
     server.setAdminPassword(adminPassword);
     server.setMinClientVersion(TVC_VERSION);   // everyone must run at least this server's own version
@@ -249,7 +253,7 @@ int main(int argc, char** argv) {
     server.setListsChangedNotifier(saveLists);
     server.setSettingsChangedNotifier([&] {   // an admin changed the max users or the join password from a client
         std::lock_guard<std::mutex> l(fileMtx);
-        writeAtomic(path("settings.txt"), "maxusers=" + std::to_string(server.maxUsers()) + "\npassword=" + server.password() + "\n");
+        writeAtomic(path("settings.txt"), "maxusers=" + std::to_string(server.maxUsers()) + "\nvideo=" + (server.allowVideo() ? "1" : "0") + "\npassword=" + server.password() + "\n");
         chmod(path("settings.txt").c_str(), 0600);
         std::string icon = server.icon();
         if (icon.empty()) std::remove(path("icon.jpg").c_str());

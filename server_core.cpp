@@ -216,6 +216,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     std::map<std::string, std::string> bannedIps;   // identity id -> IP address it was banned from, guarded by mtx
     bool locked = false;        // guarded by mtx
     int maxUsers = RelayServer::kDefaultMaxUsers;   // guarded by mtx
+    bool allowVideo = true;     // guarded by mtx; false = video packets are dropped
     std::string icon;           // guarded by mtx; the server icon (a small JPEG/PNG), empty = none
     std::string minClientVersion;   // guarded by mtx; clients older than this are refused
     std::function<void()> listsChanged;   // guarded by mtx (copied before calling)
@@ -260,9 +261,9 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     // Tells one admin the settings they can change (never the join password)
     void sendSettings(const std::shared_ptr<Client>& c) {
         int mu;
-        bool canUpdate, tour;
-        { std::lock_guard<std::mutex> lock(mtx); mu = maxUsers; canUpdate = static_cast<bool>(updateHandler); tour = tournament; }
-        c->send("V\t" + std::to_string(mu) + "\t" + (canUpdate ? "1" : "0") + "\t" + TVC_VERSION + "\t" + (tour ? "1" : "0"));
+        bool canUpdate, tour, vid;
+        { std::lock_guard<std::mutex> lock(mtx); mu = maxUsers; canUpdate = static_cast<bool>(updateHandler); tour = tournament; vid = allowVideo; }
+        c->send("V\t" + std::to_string(mu) + "\t" + (canUpdate ? "1" : "0") + "\t" + TVC_VERSION + "\t" + (tour ? "1" : "0") + "\t" + (vid ? "1" : "0"));
     }
 
     // Finds a connected user by id; mtx must be held
@@ -322,7 +323,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         // Everything below is for admins only
         bool isCmd = line.rfind("KICK ", 0) == 0 || line.rfind("BAN ", 0) == 0 || line.rfind("FMUTE ", 0) == 0 || line.rfind("LOCK ", 0) == 0 ||
                      line.rfind("MAXU ", 0) == 0 || line.rfind("JPW ", 0) == 0 || line == "SGET" || line == "SUPD" ||
-                     line == "ICON" || line.rfind("ICON ", 0) == 0;
+                     line == "ICON" || line.rfind("ICON ", 0) == 0 || line.rfind("VIDEO ", 0) == 0;
         if (!isCmd) return;
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -355,6 +356,21 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             say(c->name + (data.empty() ? " removed the server icon" : " changed the server icon"));
             fireSettingsChanged();
             c->send(std::string("O\t") + (data.empty() ? "The server icon was removed." : "The server icon was changed."));
+            return;
+        }
+        if (line.rfind("VIDEO ", 0) == 0) {   // allow / forbid video for everybody
+            bool on = line.substr(6) == "1";
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                allowVideo = on;
+                broadcast(std::string("VP\t") + (on ? "1" : "0"), 0);
+                if (!on) for (auto& kv : clients) kv.second->wantsVideo = false;
+            }
+            say(c->name + (on ? " allowed video" : " switched video off"));
+            fireSettingsChanged();
+            sendSettings(c);
+            c->send(std::string("O\t") + (on ? "Video is allowed on this server." : "Video is switched off: cameras and screen sharing stop and cannot be started."));
+            notify();
             return;
         }
         if (line.rfind("MAXU ", 0) == 0) {
@@ -653,6 +669,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             reply(std::string("OK ") + key + " " + std::to_string(c->id) + " " + tvccrypto::toHex(groupKey, sizeof(groupKey)) + " " + c->name);
             for (auto& kv : clients) reply(presenceLine(*kv.second));   // full list, including you
             reply(std::string("S\t") + (locked ? "1" : "0"));
+            if (!allowVideo) reply("VP\t0");   // (clients assume video is allowed until told otherwise)
             reply("SI\t" + tvccrypto::toHex(reinterpret_cast<const uint8_t*>(icon.data()), icon.size()));   // the server icon (may be empty)
             broadcast(presenceLine(*c), c->token);
             say(c->name + " joined (" + std::to_string(clients.size()) + " connected)");
@@ -809,6 +826,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 sendto(udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&from), sizeof(from));
             } else if (h.type == kVideo) {
                 // Camera video: nothing to look at, just pass it on to those who asked for it (never back to the sender)
+                if (!allowVideo) continue;   // an admin switched video off
                 int body = n - kHeaderSize - kAudioCounterBytes;
                 if (body < kAudioTagBytes + kVideoHeaderBytes + 1 || body > kAudioTagBytes + kVideoHeaderBytes + kMaxVideoChunk) continue;
                 h.senderId = c.id;
@@ -918,6 +936,7 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
     impl->tournament = tournament_;
     impl->locked = locked_;
     impl->maxUsers = maxUsers_;
+    impl->allowVideo = allowVideo_;
     impl->icon = icon_;
     for (auto& e : admins_) impl->adminKeys[e.userId] = e.name;
     for (auto& e : bans_) { impl->bannedKeys[e.userId] = e.name; if (!e.ip.empty()) impl->bannedIps[e.userId] = e.ip; }
@@ -1163,6 +1182,20 @@ void RelayServer::setUpdateHandler(std::function<void()> handler) {
     if (!p_) return;
     std::lock_guard<std::mutex> lock(p_->mtx);
     p_->updateHandler = std::move(handler);
+}
+
+void RelayServer::setAllowVideo(bool on) {
+    allowVideo_ = on;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->allowVideo = on;
+    p_->broadcast(std::string("VP\t") + (on ? "1" : "0"), 0);
+}
+
+bool RelayServer::allowVideo() const {
+    if (!p_) return allowVideo_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    return p_->allowVideo;
 }
 
 int RelayServer::maxUsers() const {
