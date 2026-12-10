@@ -124,7 +124,7 @@ std::string statusText(RelayServer& server) {
                     (server.locked() ? " (locked)" : "") + "\n";
     static const char* q[] = {"Normal (32 kbit/s)", "High (48 kbit/s)", "Max (64 kbit/s)", "Ultra (96 kbit/s)", "Studio (128 kbit/s)", "Extreme (192 kbit/s)", "Insane (256 kbit/s)"};
     for (const auto& c : clients) {
-        t += "\n" + c.name + (c.admin ? "  [admin]" : "") + (c.forceMuted ? "  [muted by admin]" : "") + "\n";
+        t += "\n" + c.name + (c.admin ? "  [admin]" : "") + (c.caster ? "  [caster]" : "") + (c.forceMuted ? "  [muted by admin]" : "") + "\n";
         t += "    Online: " + duration(c.secondsOnline) + "     Ping: " + (c.pingMs >= 0 ? std::to_string(c.pingMs) + " ms" : "?") + "\n";
         t += "    Version: " + (c.version.empty() ? std::string("?") : c.version) + "     Voice quality: " + q[c.quality < 0 || c.quality > 6 ? 1 : c.quality] + "\n";
         t += "    Sound: " + (c.audio.empty() ? std::string("?") : c.audio) + "\n";
@@ -168,10 +168,25 @@ int main(int argc, char** argv) {
     if (cmd == "admins") return printList("admins.txt", false);
     if (cmd == "bans") return printList("bans.txt", true);
     if (cmd == "casters") return printList("casters.txt", false);
+    if (cmd == "caster" && argc > 2) {   // make someone who is online now a caster (see "status" for the id)
+        std::string prefix = argv[2];
+        if (prefix.size() < 4) { std::fprintf(stderr, "Give at least the first 4 letters of the id (see 'status').\n"); return 1; }
+        auto online = loadList("online.txt");
+        std::vector<RelayServer::KeyEntry> hits;
+        for (const auto& e : online) if (e.userId.compare(0, prefix.size(), prefix) == 0) hits.push_back(e);
+        if (hits.empty()) { std::fprintf(stderr, "Nobody online has an id starting with '%s'.\n", prefix.c_str()); return 1; }
+        if (hits.size() > 1) { std::fprintf(stderr, "'%s' matches %zu people: type more of the id.\n", prefix.c_str(), hits.size()); return 1; }
+        auto list = loadList("casters.txt");
+        for (const auto& e : list) if (e.userId == hits[0].userId) { std::printf("%s is already a caster.\n", hits[0].name.c_str()); return 0; }
+        list.push_back(hits[0]);
+        writeAtomic(path("casters.txt"), listText(list));
+        std::printf("%s is now a caster. The server applies it within a few seconds.\n", hits[0].name.c_str());
+        return 0;
+    }
     if (cmd == "uncaster" && argc > 2) return removeFrom("casters.txt", argv[2], "Caster role removed");
     if (cmd == "revoke" && argc > 2) return removeFrom("admins.txt", argv[2], "Admin rights removed");
     if (cmd == "unban" && argc > 2) return removeFrom("bans.txt", argv[2], "Ban lifted");
-    if (cmd != "run") { std::fprintf(stderr, "Usage: cvc-server [run|status|admins|bans|casters|revoke <id>|unban <id>|uncaster <id>]\n"); return 1; }
+    if (cmd != "run") { std::fprintf(stderr, "Usage: cvc-server [run|status|admins|bans|casters|caster <id>|revoke <id>|unban <id>|uncaster <id>]\n"); return 1; }
 
     std::string password = env("CVC_PASSWORD"), adminPassword = env("CVC_ADMIN_PASSWORD");
     if (password.size() < kMinPasswordLength) {
@@ -332,7 +347,13 @@ int main(int argc, char** argv) {
         }
 
         std::string st = statusText(server);
-        if (st != lastStatus) { lastStatus = st; writeAtomic(path("status.txt"), st); }
+        if (st != lastStatus) {
+            lastStatus = st;
+            writeAtomic(path("status.txt"), st);
+            std::string on;   // who is online with the full id: "cvc-server caster <id>" looks people up here
+            for (const auto& c : server.clients()) on += c.userId + "\t" + cleanField(c.name) + "\t\n";
+            writeAtomic(path("online.txt"), on);
+        }
     }
 
     std::printf("%s  Stopping...\n", timestamp().c_str());

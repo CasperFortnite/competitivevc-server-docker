@@ -899,7 +899,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             } else if (h.type == kAudio) {
                 int body = n - kHeaderSize - kAudioCounterBytes;   // encrypted Opus + tag
                 if (body < kAudioTagBytes + 1 || body > kAudioTagBytes + kMaxOpusBytes) continue;
-                if (c.forceMuted) continue;   // muted for everybody by an admin
+                if (c.forceMuted || c.caster) continue;   // muted for everybody by an admin; casters never talk
                 // Stamp the real sender, hide the session key, forward to everyone else
                 h.senderId = c.id;
                 h.token = 0;
@@ -1062,6 +1062,7 @@ std::vector<RelayServer::ClientInfo> RelayServer::clients() const {
         ci.userId = kv.second->userId;
         ci.admin = kv.second->admin;
         ci.forceMuted = kv.second->forceMuted;
+        ci.caster = kv.second->caster;
         ci.pingMs = kv.second->ping;
         ci.udpOk = kv.second->hasUdp;
         ci.video = kv.second->wantsVideo;
@@ -1119,6 +1120,14 @@ void RelayServer::setCasters(const std::vector<KeyEntry>& list) {
     std::lock_guard<std::mutex> lock(p_->mtx);
     p_->casterKeys.clear();
     for (auto& e : list) p_->casterKeys[e.userId] = e.name;
+    for (auto& kv : p_->clients) {   // a change made in the file or the list applies to people who are online now
+        const bool want = p_->casterKeys.count(kv.second->userId) != 0;
+        if (kv.second->caster != want) {
+            kv.second->caster = want;
+            if (!want) kv.second->wantsFeed = false;
+            p_->broadcast(presenceLine(*kv.second), 0);
+        }
+    }
 }
 
 std::vector<RelayServer::KeyEntry> RelayServer::casters() const {
@@ -1300,6 +1309,24 @@ bool RelayServer::locked() const {
     if (!p_) return locked_;
     std::lock_guard<std::mutex> lock(p_->mtx);
     return p_->locked;
+}
+
+bool RelayServer::setCasterById(uint32_t id, bool on) {
+    if (!p_) return false;
+    std::string who;
+    {
+        std::lock_guard<std::mutex> lock(p_->mtx);
+        auto t = p_->findById(id);
+        if (!t) return false;
+        t->caster = on;
+        if (on) p_->casterKeys[t->userId] = t->name; else { p_->casterKeys.erase(t->userId); t->wantsFeed = false; }
+        who = t->name;
+        p_->broadcast(presenceLine(*t), 0);
+    }
+    p_->say(who + (on ? " was made a caster by the server" : " is no longer a caster (server)"));
+    p_->fireListsChanged();
+    p_->notify();
+    return true;
 }
 
 void RelayServer::kick(uint32_t id) {

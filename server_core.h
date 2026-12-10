@@ -29,6 +29,7 @@ public:
         std::string userId;       // the user's identity id (stable between joins)
         bool admin = false;
         bool forceMuted = false;
+        bool caster = false;      // a caster: always muted, may receive the clean feeds
         // What the client reports about itself (never an address): shown in the server window
         int pingMs = -1;
         std::string version, audio;   // client version, sound system and buffer size
@@ -129,6 +130,9 @@ public:
 
     // Disconnects one user (they can join again).
     void kick(uint32_t id);
+
+    // Gives or takes the caster role from the server itself (the server window, or the command line on Linux).
+    bool setCasterById(uint32_t id, bool on);
 
 private:
     struct Impl;
