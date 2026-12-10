@@ -82,6 +82,9 @@ public:
     // Called (from a background thread) when an admin asks the server to check for a new version and install it.
     // Not set = this server cannot update itself from here (the admin is told so).
     void setUpdateHandler(std::function<void()> handler);
+    // Tournament mode: the server must not update (admins who ask for an update are told so). Works while running.
+    void setTournamentMode(bool on);
+    bool tournamentMode() const;
 
     // Opens UDP + TCP on the port. On failure returns false and fills 'error'.
     bool start(uint16_t port, bool echo, std::string& error);
@@ -106,6 +109,7 @@ private:
     std::function<void()> listsChanged_;
     std::function<void()> settingsChanged_;
     std::function<void()> updateHandler_;
+    bool tournament_ = false;
     bool locked_ = false;
     int maxUsers_ = kDefaultMaxUsers;
 };

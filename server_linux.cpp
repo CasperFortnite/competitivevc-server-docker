@@ -14,6 +14,8 @@
 //   CVC_MAX_USERS       how many people can be connected at once, 1-32 (default 8)
 //   CVC_DATA            folder for admins, bans and status (default /data: mount a volume there)
 //   CVC_ECHO            1 = send your own audio back (for testing)
+//   CVC_TOURNAMENT      1 = tournament mode: admins are told the server does not update. (The Docker server is updated
+//                       from outside by Watchtower: stop that one too, see README-docker.md.)
 //
 // Network addresses are never shown, logged or saved as readable text.
 
@@ -226,6 +228,7 @@ int main(int argc, char** argv) {
     }
     server.setIpSalt(salt);
 
+    server.setTournamentMode(env("CVC_TOURNAMENT") == "1");
     server.setMaxUsers(maxUsers);
     server.setPassword(password);
     server.setAdminPassword(adminPassword);

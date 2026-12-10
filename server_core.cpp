@@ -177,6 +177,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     std::function<void()> listsChanged;   // guarded by mtx (copied before calling)
     std::function<void()> settingsChanged;   // guarded by mtx (copied before calling)
     std::function<void()> updateHandler;     // guarded by mtx (copied before calling); empty = cannot update from here
+    bool tournament = false;                 // guarded by mtx: tournament mode, no updates
     // Wrong-password tracking per IP address (guarded by mtx)
     struct Fail { int count = 0; Clock::time_point until{}; };
     std::map<uint32_t, Fail> fails;
@@ -211,9 +212,9 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     // Tells one admin the settings they can change (never the join password)
     void sendSettings(const std::shared_ptr<Client>& c) {
         int mu;
-        bool canUpdate;
-        { std::lock_guard<std::mutex> lock(mtx); mu = maxUsers; canUpdate = static_cast<bool>(updateHandler); }
-        c->send("V\t" + std::to_string(mu) + "\t" + (canUpdate ? "1" : "0") + "\t" + TVC_VERSION);
+        bool canUpdate, tour;
+        { std::lock_guard<std::mutex> lock(mtx); mu = maxUsers; canUpdate = static_cast<bool>(updateHandler); tour = tournament; }
+        c->send("V\t" + std::to_string(mu) + "\t" + (canUpdate ? "1" : "0") + "\t" + TVC_VERSION + "\t" + (tour ? "1" : "0"));
     }
 
     // Finds a connected user by id; mtx must be held
@@ -285,7 +286,9 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         if (line == "SGET") { sendSettings(c); return; }
         if (line == "SUPD") {
             std::function<void()> h;
-            { std::lock_guard<std::mutex> lock(mtx); h = updateHandler; }
+            bool tour;
+            { std::lock_guard<std::mutex> lock(mtx); h = updateHandler; tour = tournament; }
+            if (tour) { c->send("ERR Tournament mode is on: the server does not update. Turn tournament mode off on the server first."); return; }
             if (!h) { c->send("ERR This server cannot be updated from here (it updates itself in another way)."); return; }
             say(c->name + " asked the server to check for a new version");
             h();
@@ -769,6 +772,7 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
     impl->listsChanged = listsChanged_;
     impl->settingsChanged = settingsChanged_;
     impl->updateHandler = updateHandler_;
+    impl->tournament = tournament_;
     impl->locked = locked_;
     impl->maxUsers = maxUsers_;
     for (auto& e : admins_) impl->adminKeys[e.userId] = e.name;
@@ -967,6 +971,19 @@ void RelayServer::setMaxUsers(int n) {
     if (!p_) return;
     std::lock_guard<std::mutex> lock(p_->mtx);
     p_->maxUsers = n;
+}
+
+void RelayServer::setTournamentMode(bool on) {
+    tournament_ = on;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->tournament = on;
+}
+
+bool RelayServer::tournamentMode() const {
+    if (!p_) return tournament_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    return p_->tournament;
 }
 
 std::string RelayServer::password() const {

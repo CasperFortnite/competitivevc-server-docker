@@ -35,7 +35,7 @@
 //   L<TAB>id<TAB>pingMs                                 (that user's ping to the server changed)
 //   Q<TAB>id                                            (a user left)
 //   S<TAB>0|1                                           (the server is locked / open)
-//   V<TAB>maxUsers<TAB>canUpdate 0|1<TAB>serverVersion  (answer to SGET, admins only)
+//   V<TAB>maxUsers<TAB>canUpdate 0|1<TAB>serverVersion<TAB>tournamentMode 0|1  (answer to SGET, admins only)
 //   O<TAB>text                                          (a short "done" message for an admin)
 //   I<TAB>hash<TAB>hex                                  (a profile picture)
 // Video (optional camera): UDP packets of type kVideo, encrypted like audio. A client only receives video after
