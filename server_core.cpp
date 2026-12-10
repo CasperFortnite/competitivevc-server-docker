@@ -23,6 +23,7 @@
 #include "textutil.h"
 #include "protocol.h"
 #include "server_core.h"
+#include "serverkey.h"
 #include "version.h"
 
 #ifdef _WIN32
@@ -196,6 +197,8 @@ bool pictureBytesOk(const std::string& data) {
 // ---------------------------------------------------------------------------
 struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     std::atomic<bool> running{false};
+    tvccrypto::Identity serverId;      // the permanent identity of this server (signs every handshake)
+    tvccrypto::Bytes serverIdPub;
     uint16_t port = 0;
     bool echo = false;
     SOCKET udp = INVALID_SOCKET;
@@ -463,7 +466,8 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         std::string buf, line;
         if (!readLine(s, buf, line, deadline)) return;
         tvccrypto::Bytes clientPub;
-        if (line.rfind("HELLO2 ", 0) != 0 || !tvccrypto::fromHex(line.substr(7), clientPub)) {
+        const bool v3 = line.rfind("HELLO3 ", 0) == 0;   // a client that checks the identity of the server (HELLO2 = an older one)
+        if ((!v3 && line.rfind("HELLO2 ", 0) != 0) || !tvccrypto::fromHex(line.substr(7), clientPub)) {
             sendLine(s, "ERR Please update Competitive VC (this server uses encryption).");
             return;
         }
@@ -482,7 +486,14 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             if (pub.size() != 64) return;
             serverPub = pub;
             haveAltKey = ecdh.deriveAlt(clientPub, altKey);
-            sendLine(s, "KEY " + tvccrypto::toHex(pub.data(), pub.size()));
+            if (v3) {   // KEY3 <temporary key> <server identity public key> <signature over both temporary keys>
+                tvccrypto::Bytes proof;
+                if (!serverId.sign(serverkey::proofDigest(clientPub, pub), proof)) return;
+                sendLine(s, "KEY3 " + tvccrypto::toHex(pub.data(), pub.size()) + " " +
+                                tvccrypto::toHex(serverIdPub.data(), serverIdPub.size()) + " " + tvccrypto::toHex(proof.data(), proof.size()));
+            } else {
+                sendLine(s, "KEY " + tvccrypto::toHex(pub.data(), pub.size()));
+            }
         }
         auto readMessage = [&](std::string& out) -> bool {
             for (;;) {
@@ -938,6 +949,16 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
     impl->maxUsers = maxUsers_;
     impl->allowVideo = allowVideo_;
     impl->icon = icon_;
+    {   // the permanent identity: the saved one, or a new one
+        bool ok = false;
+        tvccrypto::Bytes priv;
+        if (!serverKeyHex_.empty() && tvccrypto::fromHex(serverKeyHex_, priv)) ok = impl->serverId.load(priv);
+        if (!ok && !impl->serverId.generate()) return fail("Could not make the identity of the server.", u, l);
+        impl->serverIdPub = impl->serverId.publicKey();
+        tvccrypto::Bytes now = impl->serverId.exportPrivate();
+        serverKeyHex_ = tvccrypto::toHex(now.data(), now.size());
+        fingerprint_ = serverkey::hashHex(impl->serverIdPub);
+    }
     for (auto& e : admins_) impl->adminKeys[e.userId] = e.name;
     for (auto& e : bans_) { impl->bannedKeys[e.userId] = e.name; if (!e.ip.empty()) impl->bannedIps[e.userId] = e.ip; }
     if (!tvccrypto::randomBytes(impl->groupKey, sizeof(impl->groupKey)))
@@ -1183,6 +1204,10 @@ void RelayServer::setUpdateHandler(std::function<void()> handler) {
     std::lock_guard<std::mutex> lock(p_->mtx);
     p_->updateHandler = std::move(handler);
 }
+
+void RelayServer::setServerKey(const std::string& privateKeyHex) { serverKeyHex_ = privateKeyHex; }
+std::string RelayServer::serverKeyHex() const { return serverKeyHex_; }
+std::string RelayServer::fingerprintHash() const { return fingerprint_; }
 
 void RelayServer::setAllowVideo(bool on) {
     allowVideo_ = on;

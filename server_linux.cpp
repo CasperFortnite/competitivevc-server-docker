@@ -39,6 +39,7 @@
 #include "crypto.h"
 #include "protocol.h"
 #include "server_core.h"
+#include "serverkey.h"
 #include "version.h"
 
 namespace {
@@ -261,11 +262,21 @@ int main(int argc, char** argv) {
     });
     // (no update handler: the Docker server updates itself through Watchtower, so admins are told that)
 
+    // The identity of this server: made once, kept in server.key. Clients remember its fingerprint and warn if it ever changes.
+    std::string keyHex = readAll(path("server.key"));
+    while (!keyHex.empty() && (keyHex.back() == '\n' || keyHex.back() == '\r' || keyHex.back() == ' ')) keyHex.pop_back();
+    server.setServerKey(keyHex);
+
     std::string err;
     if (!server.start(static_cast<uint16_t>(port), env("CVC_ECHO") == "1", err)) {
         std::fprintf(stderr, "Could not start: %s\n", err.c_str());
         return 1;
     }
+    if (server.serverKeyHex() != keyHex) {
+        writeAtomic(path("server.key"), server.serverKeyHex() + "\n");
+        chmod(path("server.key").c_str(), 0600);
+    }
+    std::printf("%s  Server identity: %s\n", timestamp().c_str(), serverkey::text(server.fingerprintHash()).c_str());
     saveLists();
     std::printf("%s  Competitive VC server %s is running. Max users: %d. Admin by password: %s.\n", timestamp().c_str(), TVC_VERSION,
                 maxUsers, adminPassword.empty() ? "off" : "on");

@@ -102,6 +102,13 @@ public:
     void setTournamentMode(bool on);
     bool tournamentMode() const;
 
+    // The permanent identity of this server (see serverkey.h). Give it the private key you saved last time (hex, 192 characters);
+    // without one, or if it is not valid, start() makes a new one. After start(), serverKeyHex() is the key in use: save it
+    // (when it differs from what you passed in) so the server keeps the same identity after a restart.
+    void setServerKey(const std::string& privateKeyHex);
+    std::string serverKeyHex() const;
+    std::string fingerprintHash() const;   // the full fingerprint (64 hex characters) of the identity in use; empty before start()
+
     // Opens UDP + TCP on the port. On failure returns false and fills 'error'.
     bool start(uint16_t port, bool echo, std::string& error);
 
@@ -129,4 +136,5 @@ private:
     bool locked_ = false;
     int maxUsers_ = kDefaultMaxUsers;
     bool allowVideo_ = true;
+    std::string serverKeyHex_, fingerprint_;
 };
