@@ -38,6 +38,32 @@ namespace {
 constexpr int kMaxConnections = 64;
 constexpr int kMaxFailures = 5;   // wrong passwords from one address before it is locked out for 10 minutes
 
+// ---- limits against flooding (all generous: normal use never gets near them) ----
+constexpr int kMaxConnectionsPerIp = 8;      // open connections from one address (friends in one house, plus a quick reconnect)
+constexpr double kJoinBurst = 30, kJoinPerSecond = 1.0;   // connection attempts from one address: 30 at once, then 1 per second
+constexpr int kHandshakeSeconds = 15;        // from connecting to a finished join (stops slow, never-ending handshakes)
+constexpr double kAudioPerSecond = 250, kAudioBurst = 500;   // audio packets per user (normal: 50-100 per second)
+constexpr double kVideoBytesPerSecond = 2.5e6, kVideoBurst = 4e6;   // video bytes per user (about 20 Mbit/s; a 1080p60 share is 6)
+constexpr double kMiscPerSecond = 20, kMiscBurst = 40;       // pings, hellos and other small packets per user
+constexpr double kCtlPerSecond = 10, kCtlBurst = 60;         // control messages per user (normal: about 1 per second)
+constexpr double kCtlPicCost = 10;                           // a profile picture goes to everybody, so it counts as 10
+constexpr double kCtlKickDebt = 60;                          // someone who keeps flooding anyway is disconnected
+
+// A token bucket: 'cap' at most at once, refilled at 'rate' per second. take() says whether there was enough left.
+struct Bucket {
+    double tokens = 0, cap = 0, rate = 0;
+    Clock::time_point last{};
+    void setup(double capacity, double perSecond) { cap = capacity; rate = perSecond; tokens = capacity; last = Clock::now(); }
+    bool take(double cost, Clock::time_point now) {
+        double dt = std::chrono::duration<double>(now - last).count();
+        last = now;
+        if (dt > 0) { tokens += dt * rate; if (tokens > cap) tokens = cap; }
+        if (tokens >= cost) { tokens -= cost; return true; }
+        tokens -= 1;   // asking too much keeps costing: a steady flood runs the bucket far below zero
+        return false;
+    }
+};
+
 uint64_t randomToken() {
     uint64_t t = 0;
     do {
@@ -57,7 +83,7 @@ bool sendAll(SOCKET s, const std::string& data) {
 }
 bool sendLine(SOCKET s, const std::string& line) { return sendAll(s, line + "\n"); }
 
-bool readLine(SOCKET s, std::string& buf, std::string& line) {
+bool readLine(SOCKET s, std::string& buf, std::string& line, Clock::time_point deadline) {
     for (;;) {
         size_t nl = buf.find('\n');
         if (nl != std::string::npos) {
@@ -67,6 +93,7 @@ bool readLine(SOCKET s, std::string& buf, std::string& line) {
             return true;
         }
         if (buf.size() > 4096) return false;
+        if (Clock::now() > deadline) return false;
         char tmp[512];
         int n = recv(s, tmp, sizeof(tmp), 0);
         if (n <= 0) return false;   // closed, timed out, or error
@@ -93,6 +120,15 @@ struct Client {
     bool wantsVideo = false;   // sent "VID 1": forward camera video to this client
     Clock::time_point joined = Clock::now();
     std::shared_ptr<tvccrypto::SecureStream> chan;   // the encrypted control connection
+    Bucket audioB, videoB, miscB, ctlB;              // flood limits (see the constants at the top)
+    Clock::time_point lastThrottleLog{};
+
+    Client() {
+        audioB.setup(kAudioBurst, kAudioPerSecond);
+        videoB.setup(kVideoBurst, kVideoBytesPerSecond);
+        miscB.setup(kMiscBurst, kMiscPerSecond);
+        ctlB.setup(kCtlBurst, kCtlPerSecond);
+    }
 
     bool send(const std::string& line) { return chan && chan->sendMessage(tcp, line); }
 };
@@ -181,6 +217,10 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     // Wrong-password tracking per IP address (guarded by mtx)
     struct Fail { int count = 0; Clock::time_point until{}; };
     std::map<uint32_t, Fail> fails;
+    // Connection limits per address (guarded by mtx)
+    struct IpState { int open = 0; Bucket joins; };
+    std::map<uint32_t, IpState> ipStates;
+    Clock::time_point lastLimitLog{};
 
     // One key for all audio packets of this server run, handed to each player over the encrypted control
     // connection. The server never decrypts audio itself: it only forwards the packets.
@@ -372,8 +412,10 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             ~Guard() { cvcCloseSocket(s); --self->connections; }
         } guard{this, s};
 
-        cvcSetTimeoutMs(s, SO_RCVTIMEO, 20000);
+        cvcSetTimeoutMs(s, SO_RCVTIMEO, 8000);
         cvcSetTimeoutMs(s, SO_SNDTIMEO, 3000);
+        // The whole join must finish in a few seconds: someone sending one byte at a time cannot hold a connection open
+        Clock::time_point deadline = Clock::now() + std::chrono::seconds(kHandshakeSeconds);
 
         sockaddr_in peer{};
         cvcSockLen peerLen = sizeof(peer);
@@ -381,7 +423,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
 
         // 1. Key exchange in plain text (only public keys travel), 2. everything after is encrypted
         std::string buf, line;
-        if (!readLine(s, buf, line)) return;
+        if (!readLine(s, buf, line, deadline)) return;
         tvccrypto::Bytes clientPub;
         if (line.rfind("HELLO2 ", 0) != 0 || !tvccrypto::fromHex(line.substr(7), clientPub)) {
             sendLine(s, "ERR Please update Competitive VC (this server uses encryption).");
@@ -416,6 +458,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                     }
                     return false;
                 }
+                if (Clock::now() > deadline) return false;   // a join that takes too long
                 if (chan->fill(s) <= 0) return false;   // closed, timed out or error
             }
         };
@@ -508,6 +551,13 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             if (!isAdminPw && !sameSecret(wanted, givenPassword)) {
                 {
                     std::lock_guard<std::mutex> lock(mtx);
+                    if (fails.size() > 1000) {   // forget old lockouts so this list cannot grow without end
+                        auto now = Clock::now();
+                        for (auto it = fails.begin(); it != fails.end();) {
+                            if (it->second.count < kMaxFailures || now >= it->second.until) it = fails.erase(it);
+                            else ++it;
+                        }
+                    }
                     Fail& f = fails[ipKey];
                     if (++f.count >= kMaxFailures) f.until = Clock::now() + std::chrono::minutes(10);
                 }
@@ -586,8 +636,26 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         }
         notify();
 
+        deadline = Clock::time_point::max();   // joined: no more handshake limit
         cvcSetTimeoutMs(s, SO_RCVTIMEO, 45000);   // clients ping every 15 s
         while (readMessage(line)) {
+            // Flood limit: a normal user sends about one message a second. Too many are ignored; someone who keeps
+            // going anyway is disconnected (they can join again).
+            double cost = (line.rfind("PIC", 0) == 0) ? kCtlPicCost : 1.0;
+            bool allowedNow;
+            bool tooMuch = false;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                allowedNow = c->ctlB.take(cost, Clock::now());
+                tooMuch = c->ctlB.tokens < -kCtlKickDebt;
+            }
+            if (tooMuch) {
+                say(c->name + " was disconnected for sending too many messages");
+                c->send("K\tkick");
+                break;
+            }
+            if (!allowedNow) continue;
+
             // PING just proves the client is still there. "RTT <ms>" is the client's measured ping: tell everybody.
             if (line == "VID 1" || line == "VID 0") {
                 std::lock_guard<std::mutex> lock(mtx);
@@ -620,15 +688,52 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
 
     void tcpLoop(std::shared_ptr<Impl> self) {
         while (running) {
-            SOCKET c = accept(listener, nullptr, nullptr);
+            sockaddr_in peer{};
+            cvcSockLen peerLen = sizeof(peer);
+            SOCKET c = accept(listener, reinterpret_cast<sockaddr*>(&peer), &peerLen);
             if (c == INVALID_SOCKET) {
                 if (!running) break;
                 cvcSleepMs(50);
                 continue;
             }
             if (connections >= kMaxConnections) { cvcCloseSocket(c); continue; }
+
+            // Per-address limits, checked before any work is done for this connection
+            const uint32_t ip = peer.sin_addr.s_addr;
+            const char* refused = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                auto now = Clock::now();
+                if (ipStates.size() > 512) {   // forget addresses that have been quiet for a while
+                    for (auto it = ipStates.begin(); it != ipStates.end();) {
+                        if (it->second.open == 0 && now - it->second.joins.last > std::chrono::minutes(10)) it = ipStates.erase(it);
+                        else ++it;
+                    }
+                }
+                auto it = ipStates.find(ip);
+                if (it == ipStates.end()) {
+                    IpState st;
+                    st.joins.setup(kJoinBurst, kJoinPerSecond);
+                    it = ipStates.emplace(ip, st).first;
+                }
+                IpState& st = it->second;
+                if (st.open >= kMaxConnectionsPerIp) refused = "too many open connections from one address";
+                else if (!st.joins.take(1, now)) refused = "too many connection attempts from one address";
+                else ++st.open;
+                if (refused && now - lastLimitLog > std::chrono::seconds(30)) {
+                    lastLimitLog = now;
+                    say(std::string("Connection refused: ") + refused);
+                }
+            }
+            if (refused) { cvcCloseSocket(c); continue; }
+
             ++connections;
-            std::thread([self, c] { self->handleConnection(c); }).detach();
+            std::thread([self, c, ip] {
+                self->handleConnection(c);
+                std::lock_guard<std::mutex> lock(self->mtx);
+                auto it = self->ipStates.find(ip);
+                if (it != self->ipStates.end() && it->second.open > 0) --it->second.open;
+            }).detach();
         }
     }
 
@@ -656,6 +761,21 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             if (from.sin_addr.s_addr != c.ip.s_addr) continue;  // key used from a different address: ignore
             c.udp = from;
             c.hasUdp = true;
+
+            // Flood limits per user: what is over the limit is dropped, and the server owner sees a line now and then
+            {
+                auto now = Clock::now();
+                bool ok = h.type == kAudio ? c.audioB.take(1, now)
+                        : h.type == kVideo ? c.videoB.take(n, now)
+                                           : c.miscB.take(1, now);
+                if (!ok) {
+                    if (now - c.lastThrottleLog > std::chrono::seconds(60)) {
+                        c.lastThrottleLog = now;
+                        say(c.name + " is sending too much data and is being limited");
+                    }
+                    continue;
+                }
+            }
 
             if (h.type == kPing) {
                 // Ping: send the packet straight back (same payload) so the client can measure the round trip

@@ -6,6 +6,11 @@
 // TCP port N : joining and the user list. A client proves who it is by signing the handshake with its
 //              own identity key (no accounts, no login service), sends the server password and gets a
 //              session key. A separate admin password lets a user become an admin of this server.
+//
+// Flood limits (constants at the top of server_core.cpp; far above normal use): per address at most 8 open connections and
+// 30 connection attempts at once, then 1 per second; a join must finish within 15 seconds; per user audio 250 packets/s,
+// video 2.5 MB/s, other small packets 20/s, control messages 10/s (a profile picture counts as 10). Too much is dropped; a user
+// who keeps flooding the control connection is disconnected.
 
 #include <cstdint>
 #include <functional>
