@@ -3,7 +3,7 @@
 // When you release a new version: raise TVC_VERSION here, build, and put the same number in the
 // two installer scripts (AppVersion=...) and in latest.json (installer\make-latest-json.ps1 does that).
 
-#define TVC_VERSION "2.1.4"
+#define TVC_VERSION "2.1.5"
 
 // The address of the folder that holds latest.json and the installers (must be https and end with /).
 // With GitHub Releases this is: https://github.com/OWNER/REPO/releases/latest/download/  (REPO must be public).
