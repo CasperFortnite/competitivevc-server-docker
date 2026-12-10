@@ -7,7 +7,7 @@
 //   cvc-server unban <id>          lift a ban
 //
 // Environment variables:
-//   CVC_PASSWORD        join password, at least 6 characters (required)
+//   CVC_PASSWORD        join password, at least 8 characters recommended (6 is the minimum)
 //   CVC_ADMIN_PASSWORD  typed instead of the join password it makes a user an admin; at least 8 characters,
 //                       different from CVC_PASSWORD (optional)
 //   CVC_PORT            default 40000 (TCP and UDP)
@@ -176,6 +176,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Set CVC_PASSWORD to a join password of at least %zu characters.\n", kMinPasswordLength);
         return 2;
     }
+    if (password.size() < kMinNewPasswordLength)
+        std::fprintf(stderr, "Warning: CVC_PASSWORD has fewer than %zu characters. It still works, but a longer one is safer.\n", kMinNewPasswordLength);
     if (!adminPassword.empty() && (adminPassword.size() < 8 || adminPassword == password)) {
         std::fprintf(stderr, "CVC_ADMIN_PASSWORD must have at least 8 characters and differ from CVC_PASSWORD: admin by password is OFF.\n");
         adminPassword.clear();
@@ -218,6 +220,18 @@ int main(int argc, char** argv) {
     server.setLogger([&](const std::string& line) {
         std::lock_guard<std::mutex> l(logMtx);
         std::printf("%s  %s\n", timestamp().c_str(), line.c_str());
+    });
+
+    // Everything admins do is also kept in audit.log (it stays after a restart; docker logs do not). At most 1 MB: the old file
+    // is kept as audit.log.1.
+    server.setAuditLogger([&](const std::string& line) {
+        std::lock_guard<std::mutex> l(logMtx);
+        const std::string f = path("audit.log");
+        struct stat st;
+        if (stat(f.c_str(), &st) == 0 && st.st_size > 1000000) std::rename(f.c_str(), (f + ".1").c_str());
+        std::ofstream o(f, std::ios::app);
+        o << timestamp() << "  " << cleanField(line) << "\n";
+        chmod(f.c_str(), 0600);
     });
 
     // secret that makes the saved address hashes of bans unreadable (made once)

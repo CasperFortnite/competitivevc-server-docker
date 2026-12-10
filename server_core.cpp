@@ -239,6 +239,14 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     uint8_t groupKey[tvccrypto::kKeyBytes] = {};
 
     void say(const std::string& s) { if (log) log(s); }
+    // Something an admin did: logged with the admin's short identity id (names can be copied, ids cannot), and also handed to
+    // the audit logger (the host keeps those lines in a file that stays after a restart).
+    std::function<void(const std::string&)> auditLog;
+    void sayAdmin(const Client& admin, const std::string& s) {
+        std::string t = s + " [admin id " + admin.userId.substr(0, 8) + "]";
+        say(t);
+        if (auditLog) auditLog(t);
+    }
     void notify() { if (changed) changed(); }
 
     // mtx must be held
@@ -343,7 +351,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             { std::lock_guard<std::mutex> lock(mtx); h = updateHandler; tour = tournament; }
             if (tour) { c->send("ERR Tournament mode is on: the server does not update. Turn tournament mode off on the server first."); return; }
             if (!h) { c->send("ERR This server cannot be updated from here (it updates itself in another way)."); return; }
-            say(c->name + " asked the server to check for a new version");
+            sayAdmin(*c, c->name + " asked the server to check for a new version");
             h();
             c->send("O\tThe server is checking for a new version. If there is one, it installs it and restarts: everyone reconnects in a moment.");
             return;
@@ -356,7 +364,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 icon = data;
                 broadcast("SI\t" + tvccrypto::toHex(reinterpret_cast<const uint8_t*>(data.data()), data.size()), 0);
             }
-            say(c->name + (data.empty() ? " removed the server icon" : " changed the server icon"));
+            sayAdmin(*c, c->name + (data.empty() ? " removed the server icon" : " changed the server icon"));
             fireSettingsChanged();
             c->send(std::string("O\t") + (data.empty() ? "The server icon was removed." : "The server icon was changed."));
             return;
@@ -369,7 +377,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 broadcast(std::string("VP\t") + (on ? "1" : "0"), 0);
                 if (!on) for (auto& kv : clients) kv.second->wantsVideo = false;
             }
-            say(c->name + (on ? " allowed video" : " switched video off"));
+            sayAdmin(*c, c->name + (on ? " allowed video" : " switched video off"));
             fireSettingsChanged();
             sendSettings(c);
             c->send(std::string("O\t") + (on ? "Video is allowed on this server." : "Video is switched off: cameras and screen sharing stop and cannot be started."));
@@ -383,7 +391,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 return;
             }
             { std::lock_guard<std::mutex> lock(mtx); maxUsers = n; }
-            say(c->name + " set the maximum number of users to " + std::to_string(n));
+            sayAdmin(*c, c->name + " set the maximum number of users to " + std::to_string(n));
             fireSettingsChanged();
             sendSettings(c);
             c->send("O\tMaximum number of users: " + std::to_string(n) + ". People who are already connected stay.");
@@ -396,8 +404,8 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             for (unsigned char ch : pw) if (ch < 32 || ch == 127) printable = false;
             std::string adminPw;
             { std::lock_guard<std::mutex> lock(mtx); adminPw = adminPassword; }
-            if (!printable || pw.size() < kMinPasswordLength) {
-                c->send("ERR The join password needs at least " + std::to_string(kMinPasswordLength) + " characters.");
+            if (!printable || pw.size() < kMinNewPasswordLength) {
+                c->send("ERR The join password needs at least " + std::to_string(kMinNewPasswordLength) + " characters.");
                 return;
             }
             if (!adminPw.empty() && sameSecret(adminPw, pw)) {
@@ -405,7 +413,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 return;
             }
             { std::lock_guard<std::mutex> lock(mtx); password = pw; }
-            say(c->name + " changed the join password");
+            sayAdmin(*c, c->name + " changed the join password");
             fireSettingsChanged();
             c->send("O\tThe join password was changed. It applies to the next person who joins: people who are connected stay.");
             return;
@@ -413,7 +421,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         if (line.rfind("LOCK ", 0) == 0) {
             bool on = line.substr(5) == "1";
             { std::lock_guard<std::mutex> lock(mtx); locked = on; broadcast(std::string("S\t") + (on ? "1" : "0"), 0); }
-            say(c->name + (on ? " locked the server" : " opened the server"));
+            sayAdmin(*c, c->name + (on ? " locked the server" : " opened the server"));
             notify();
             return;
         }
@@ -440,9 +448,10 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 cvcShutdownBoth(t->tcp);
             }
         }
-        if (cmd == "FMUTE") say(c->name + (t->forceMuted ? " muted " : " unmuted ") + t->name + " for everyone");
-        else if (cmd == "BAN") { say(c->name + " banned " + t->name); fireListsChanged(); }
-        else say(c->name + " removed " + t->name);
+        const std::string who = t->name + " (id " + t->userId.substr(0, 8) + ")";
+        if (cmd == "FMUTE") sayAdmin(*c, c->name + (t->forceMuted ? " muted " : " unmuted ") + who + " for everyone");
+        else if (cmd == "BAN") { sayAdmin(*c, c->name + " banned " + who); fireListsChanged(); }
+        else sayAdmin(*c, c->name + " removed " + who);
         notify();
     }
 
@@ -647,6 +656,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         }
         if (grantedAdmin) {
             say(name + " became an admin");
+            if (auditLog) auditLog(name + " became an admin (by admin password) [id " + userId.substr(0, 8) + "]");
             fireListsChanged();
             notify();
             reply("ERR ADMIN_GRANTED");   // the app tells them to join again with the normal password
@@ -871,6 +881,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
 RelayServer::RelayServer() = default;
 RelayServer::~RelayServer() { stop(); }
 
+void RelayServer::setAuditLogger(std::function<void(const std::string&)> f) { auditLog_ = std::move(f); }
 void RelayServer::setLogger(std::function<void(const std::string&)> log) { log_ = std::move(log); }
 void RelayServer::setChangeNotifier(std::function<void()> notify) { changed_ = std::move(notify); }
 
@@ -937,6 +948,7 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
     impl->udp = u;
     impl->listener = l;
     impl->log = log_;
+    impl->auditLog = auditLog_;
     impl->changed = changed_;
     impl->password = password_;
     impl->adminPassword = adminPassword_;

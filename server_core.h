@@ -18,7 +18,8 @@
 #include <string>
 #include <vector>
 
-constexpr size_t kMinPasswordLength = 6;   // the server refuses shorter passwords
+constexpr size_t kMinPasswordLength = 6;      // a server with a shorter password does not start (older servers may still use 6 or 7)
+constexpr size_t kMinNewPasswordLength = 8;   // a password that is set now (from a client, or in the Windows server window) needs this
 
 class RelayServer {
 public:
@@ -46,6 +47,9 @@ public:
     // One line of text per event ("Casper joined (2 connected)"). Called from background
     // threads, so keep it short (queue the text, wake a window). Set before start().
     void setLogger(std::function<void(const std::string&)> log);
+    // Called for everything an admin does (kick, ban, mute, settings, password change...), with the admin's short identity id.
+    // The Linux server keeps these lines in audit.log.
+    void setAuditLogger(std::function<void(const std::string&)> log);
 
     // Called (from a background thread) when someone joins or leaves.
     void setChangeNotifier(std::function<void()> notify);
@@ -125,7 +129,7 @@ public:
 private:
     struct Impl;
     std::shared_ptr<Impl> p_;
-    std::function<void(const std::string&)> log_;
+    std::function<void(const std::string&)> log_, auditLog_;
     std::function<void()> changed_;
     std::string password_, adminPassword_, minVersion_, icon_;
     std::vector<KeyEntry> admins_, bans_;
