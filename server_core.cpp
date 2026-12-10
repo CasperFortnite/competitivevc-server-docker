@@ -181,6 +181,13 @@ std::string fromHexString(const std::string& hex, size_t maxBytes) {
 
 constexpr int kMaxPicBytes = 3600;   // a 64x64 JPEG is about 2-3 kB; the hex form must fit one control message
 
+// A JPEG or PNG (checked by its first bytes); an empty string is allowed too (= no picture)
+bool pictureBytesOk(const std::string& data) {
+    if (data.empty()) return true;
+    return data.size() >= 4 && ((static_cast<uint8_t>(data[0]) == 0xFF && static_cast<uint8_t>(data[1]) == 0xD8) ||
+                                (static_cast<uint8_t>(data[0]) == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'));
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -209,6 +216,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     std::map<std::string, std::string> bannedIps;   // identity id -> IP address it was banned from, guarded by mtx
     bool locked = false;        // guarded by mtx
     int maxUsers = RelayServer::kDefaultMaxUsers;   // guarded by mtx
+    std::string icon;           // guarded by mtx; the server icon (a small JPEG/PNG), empty = none
     std::string minClientVersion;   // guarded by mtx; clients older than this are refused
     std::function<void()> listsChanged;   // guarded by mtx (copied before calling)
     std::function<void()> settingsChanged;   // guarded by mtx (copied before calling)
@@ -313,7 +321,8 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
 
         // Everything below is for admins only
         bool isCmd = line.rfind("KICK ", 0) == 0 || line.rfind("BAN ", 0) == 0 || line.rfind("FMUTE ", 0) == 0 || line.rfind("LOCK ", 0) == 0 ||
-                     line.rfind("MAXU ", 0) == 0 || line.rfind("JPW ", 0) == 0 || line == "SGET" || line == "SUPD";
+                     line.rfind("MAXU ", 0) == 0 || line.rfind("JPW ", 0) == 0 || line == "SGET" || line == "SUPD" ||
+                     line == "ICON" || line.rfind("ICON ", 0) == 0;
         if (!isCmd) return;
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -333,6 +342,19 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             say(c->name + " asked the server to check for a new version");
             h();
             c->send("O\tThe server is checking for a new version. If there is one, it installs it and restarts: everyone reconnects in a moment.");
+            return;
+        }
+        if (line == "ICON" || line.rfind("ICON ", 0) == 0) {   // the server icon: "ICON <hex of the picture>", or "ICON" to remove it
+            std::string data = line.size() > 5 ? fromHexString(line.substr(5), kMaxPicBytes) : std::string();
+            if ((line.size() > 5 && data.empty()) || !pictureBytesOk(data)) { c->send("ERR That picture is not valid or too big."); return; }
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                icon = data;
+                broadcast("SI\t" + tvccrypto::toHex(reinterpret_cast<const uint8_t*>(data.data()), data.size()), 0);
+            }
+            say(c->name + (data.empty() ? " removed the server icon" : " changed the server icon"));
+            fireSettingsChanged();
+            c->send(std::string("O\t") + (data.empty() ? "The server icon was removed." : "The server icon was changed."));
             return;
         }
         if (line.rfind("MAXU ", 0) == 0) {
@@ -631,6 +653,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             reply(std::string("OK ") + key + " " + std::to_string(c->id) + " " + tvccrypto::toHex(groupKey, sizeof(groupKey)) + " " + c->name);
             for (auto& kv : clients) reply(presenceLine(*kv.second));   // full list, including you
             reply(std::string("S\t") + (locked ? "1" : "0"));
+            reply("SI\t" + tvccrypto::toHex(reinterpret_cast<const uint8_t*>(icon.data()), icon.size()));   // the server icon (may be empty)
             broadcast(presenceLine(*c), c->token);
             say(c->name + " joined (" + std::to_string(clients.size()) + " connected)");
         }
@@ -641,7 +664,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         while (readMessage(line)) {
             // Flood limit: a normal user sends about one message a second. Too many are ignored; someone who keeps
             // going anyway is disconnected (they can join again).
-            double cost = (line.rfind("PIC", 0) == 0) ? kCtlPicCost : 1.0;
+            double cost = (line.rfind("PIC", 0) == 0 || line.rfind("ICON", 0) == 0) ? kCtlPicCost : 1.0;
             bool allowedNow;
             bool tooMuch = false;
             {
@@ -895,6 +918,7 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
     impl->tournament = tournament_;
     impl->locked = locked_;
     impl->maxUsers = maxUsers_;
+    impl->icon = icon_;
     for (auto& e : admins_) impl->adminKeys[e.userId] = e.name;
     for (auto& e : bans_) { impl->bannedKeys[e.userId] = e.name; if (!e.ip.empty()) impl->bannedIps[e.userId] = e.ip; }
     if (!tvccrypto::randomBytes(impl->groupKey, sizeof(impl->groupKey)))
@@ -1104,6 +1128,21 @@ bool RelayServer::tournamentMode() const {
     if (!p_) return tournament_;
     std::lock_guard<std::mutex> lock(p_->mtx);
     return p_->tournament;
+}
+
+void RelayServer::setIcon(const std::string& jpeg) {
+    std::string data = (jpeg.size() <= static_cast<size_t>(kMaxPicBytes) && pictureBytesOk(jpeg)) ? jpeg : std::string();
+    icon_ = data;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->icon = data;
+    p_->broadcast("SI\t" + tvccrypto::toHex(reinterpret_cast<const uint8_t*>(data.data()), data.size()), 0);
+}
+
+std::string RelayServer::icon() const {
+    if (!p_) return icon_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    return p_->icon;
 }
 
 std::string RelayServer::password() const {

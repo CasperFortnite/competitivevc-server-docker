@@ -233,6 +233,7 @@ int main(int argc, char** argv) {
     server.setPassword(password);
     server.setAdminPassword(adminPassword);
     server.setMinClientVersion(TVC_VERSION);   // everyone must run at least this server's own version
+    server.setIcon(readAll(path("icon.jpg")));   // the server icon (an admin can change it from a client; you can also replace this file)
     server.setAdmins(loadList("admins.txt"));
     server.setBans(loadList("bans.txt"));
 
@@ -250,6 +251,9 @@ int main(int argc, char** argv) {
         std::lock_guard<std::mutex> l(fileMtx);
         writeAtomic(path("settings.txt"), "maxusers=" + std::to_string(server.maxUsers()) + "\npassword=" + server.password() + "\n");
         chmod(path("settings.txt").c_str(), 0600);
+        std::string icon = server.icon();
+        if (icon.empty()) std::remove(path("icon.jpg").c_str());
+        else writeAtomic(path("icon.jpg"), icon);
     });
     // (no update handler: the Docker server updates itself through Watchtower, so admins are told that)
 
