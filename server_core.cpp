@@ -45,6 +45,7 @@ constexpr int kMaxConnectionsPerIp = 8;      // open connections from one addres
 constexpr double kJoinBurst = 30, kJoinPerSecond = 1.0;   // connection attempts from one address: 30 at once, then 1 per second
 constexpr int kHandshakeSeconds = 15;        // from connecting to a finished join (stops slow, never-ending handshakes)
 constexpr double kAudioPerSecond = 250, kAudioBurst = 500;   // audio packets per user (normal: 50-100 per second)
+constexpr double kTourneyVideoBytesPerSecond = 5e6, kTourneyVideoBurst = 8e6;   // tournament mode: about 40 Mbit/s per player (a high quality screen share and a camera together)
 constexpr double kVideoBytesPerSecond = 2.5e6, kVideoBurst = 4e6;   // video bytes per user (about 20 Mbit/s; a 1080p60 share is 6)
 constexpr double kMiscPerSecond = 20, kMiscBurst = 40;       // pings, hellos and other small packets per user
 constexpr double kCtlPerSecond = 10, kCtlBurst = 60;         // control messages per user (normal: about 1 per second)
@@ -297,8 +298,14 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
 
     // Tournament mode on or off (mtx must be held). On: normal video stops (only the clean feeds for the casters are allowed).
     // Off: the feeds stop. Everybody is told.
+    void applyVideoLimit(Client& c) {   // (mtx must be held)
+        if (tournament) c.videoB.setup(kTourneyVideoBurst, kTourneyVideoBytesPerSecond);
+        else c.videoB.setup(kVideoBurst, kVideoBytesPerSecond);
+    }
+
     void applyTournamentLocked(bool on) {
         tournament = on;
+        for (auto& kv : clients) applyVideoLimit(*kv.second);
         broadcast(std::string("TN\t") + (on ? "1" : "0"), 0);
         for (auto& kv : clients) {
             if (on) kv.second->wantsVideo = false;
@@ -779,6 +786,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             c->id = nextId++;
             do { c->token = randomToken(); } while (clients.count(c->token));
             clients[c->token] = c;
+            applyVideoLimit(*c);
 
             char key[17];
             std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(c->token));
