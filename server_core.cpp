@@ -290,6 +290,17 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         if (f) f();
     }
 
+    // Tournament mode on or off (mtx must be held). On: normal video stops (only the clean feeds for the casters are allowed).
+    // Off: the feeds stop. Everybody is told.
+    void applyTournamentLocked(bool on) {
+        tournament = on;
+        broadcast(std::string("TN\t") + (on ? "1" : "0"), 0);
+        for (auto& kv : clients) {
+            if (on) kv.second->wantsVideo = false;
+            else kv.second->wantsFeed = false;
+        }
+    }
+
     // Tells one admin the settings they can change (never the join password)
     void sendSettings(const std::shared_ptr<Client>& c) {
         int mu;
@@ -355,7 +366,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         // Everything below is for admins only
         bool isCmd = line.rfind("KICK ", 0) == 0 || line.rfind("BAN ", 0) == 0 || line.rfind("FMUTE ", 0) == 0 || line.rfind("LOCK ", 0) == 0 ||
                      line.rfind("MAXU ", 0) == 0 || line.rfind("JPW ", 0) == 0 || line == "SGET" || line == "SUPD" ||
-                     line == "ICON" || line.rfind("ICON ", 0) == 0 || line == "SNAME" || line.rfind("SNAME ", 0) == 0 || line.rfind("VIDEO ", 0) == 0 || line.rfind("CASTER ", 0) == 0;
+                     line == "ICON" || line.rfind("ICON ", 0) == 0 || line == "SNAME" || line.rfind("SNAME ", 0) == 0 || line.rfind("TOURN ", 0) == 0 || line.rfind("VIDEO ", 0) == 0 || line.rfind("CASTER ", 0) == 0;
         if (!isCmd) return;
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -400,6 +411,20 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             sayAdmin(*c, c->name + (nm.empty() ? " removed the server name" : " changed the server name to " + nm));
             fireSettingsChanged();
             c->send(std::string("O\t") + (nm.empty() ? "The server name was removed." : "The server name was changed."));
+            return;
+        }
+        if (line.rfind("TOURN ", 0) == 0) {   // tournament mode: no normal video, only the clean feeds for the casters; the server does not update
+            bool on = line.substr(6) == "1";
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                applyTournamentLocked(on);
+            }
+            sayAdmin(*c, c->name + (on ? " switched tournament mode on" : " switched tournament mode off"));
+            fireSettingsChanged();
+            sendSettings(c);
+            c->send(std::string("O\t") + (on ? "Tournament mode is on: no normal video, only the feeds for the casters. The server does not update."
+                                              : "Tournament mode is off."));
+            notify();
             return;
         }
         if (line.rfind("VIDEO ", 0) == 0) {   // allow / forbid video for everybody
@@ -748,6 +773,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             for (auto& kv : clients) reply(presenceLine(*kv.second));   // full list, including you
             reply(std::string("S\t") + (locked ? "1" : "0"));
             if (!allowVideo) reply("VP\t0");   // (clients assume video is allowed until told otherwise)
+            if (tournament) reply("TN\t1");     // (and that the server is not in tournament mode)
             reply("SI\t" + tvccrypto::toHex(reinterpret_cast<const uint8_t*>(icon.data()), icon.size()));   // the server icon (may be empty)
             reply("SN\t" + serverName);   // the server name (may be empty). Sent only now: you had to know the password to get here
             broadcast(presenceLine(*c), c->token);
@@ -909,7 +935,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 sendto(udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&from), sizeof(from));
             } else if (h.type == kVideo) {
                 // Camera video: nothing to look at, just pass it on to those who asked for it (never back to the sender)
-                if (!allowVideo) continue;   // an admin switched video off
+                if (!tournament && !allowVideo) continue;   // an admin switched video off (the feeds of a tournament still work)
                 int body = n - kHeaderSize - kAudioCounterBytes;
                 if (body < kAudioTagBytes + kVideoHeaderBytes + 1 || body > kAudioTagBytes + kVideoHeaderBytes + kMaxVideoChunk) continue;
                 // The sender can mark a video packet (in the header's seq field): bit 0 = also give it to the casters as a
@@ -922,8 +948,8 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 for (auto& kv : clients) {
                     Client& o = *kv.second;
                     if (!o.hasUdp || &o == &c) continue;
-                    const bool asFeed = o.caster && o.wantsFeed && (feed || casterOnly);
-                    const bool normal = o.wantsVideo && !casterOnly;
+                    const bool asFeed = tournament && o.caster && o.wantsFeed && (feed || casterOnly);   // feeds only exist in tournament mode
+                    const bool normal = !tournament && o.wantsVideo && !casterOnly;                      // and there normal video does not
                     if (!asFeed && !normal) continue;
                     sendto(udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&o.udp), sizeof(o.udp));
                 }
@@ -1269,7 +1295,7 @@ void RelayServer::setTournamentMode(bool on) {
     tournament_ = on;
     if (!p_) return;
     std::lock_guard<std::mutex> lock(p_->mtx);
-    p_->tournament = on;
+    p_->applyTournamentLocked(on);
 }
 
 bool RelayServer::tournamentMode() const {

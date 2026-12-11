@@ -14,7 +14,7 @@
 //   CVC_MAX_USERS       how many people can be connected at once, 1-32 (default 8)
 //   CVC_DATA            folder for admins, bans and status (default /data: mount a volume there)
 //   CVC_ECHO            1 = send your own audio back (for testing)
-//   CVC_TOURNAMENT      1 = tournament mode: admins are told the server does not update. (The Docker server is updated
+//   CVC_TOURNAMENT      1 = tournament mode: no normal video, only the clean feeds for casters; admins are told the server does not update. (Admins can also switch it from a client.) (The Docker server is updated
 //                       from outside by Watchtower: stop that one too, see README-docker.md.)
 //
 // Network addresses are never shown, logged or saved as readable text.
@@ -202,6 +202,7 @@ int main(int argc, char** argv) {
     int port = std::atoi(env("CVC_PORT", "40000").c_str());
     if (port < 1 || port > 65535) { std::fprintf(stderr, "CVC_PORT must be 1-65535.\n"); return 2; }
 
+    bool tournamentOn = env("CVC_TOURNAMENT") == "1";   // an admin can switch it from a client (kept in settings.txt)
     bool allowVideo = true;   // an admin can switch video off from the client (kept in settings.txt)
     int maxUsers = std::atoi(env("CVC_MAX_USERS", "8").c_str());
     if (maxUsers < 1 || maxUsers > RelayServer::kHardMaxUsers) {
@@ -221,6 +222,8 @@ int main(int argc, char** argv) {
                 if (n >= 1 && n <= RelayServer::kHardMaxUsers) maxUsers = n;
             } else if (ln.rfind("video=", 0) == 0) {
                 allowVideo = ln.substr(6) != "0";
+            } else if (ln.rfind("tournament=", 0) == 0) {
+                tournamentOn = ln.substr(11) == "1";
             } else if (ln.rfind("password=", 0) == 0) {
                 std::string pw = ln.substr(9);
                 if (pw.size() >= kMinPasswordLength && pw != adminPassword) password = pw;
@@ -263,7 +266,7 @@ int main(int argc, char** argv) {
     }
     server.setIpSalt(salt);
 
-    server.setTournamentMode(env("CVC_TOURNAMENT") == "1");
+    server.setTournamentMode(tournamentOn);
     server.setMaxUsers(maxUsers);
     server.setAllowVideo(allowVideo);
     server.setPassword(password);
@@ -293,7 +296,7 @@ int main(int argc, char** argv) {
     server.setListsChangedNotifier(saveLists);
     server.setSettingsChangedNotifier([&] {   // an admin changed the max users or the join password from a client
         std::lock_guard<std::mutex> l(fileMtx);
-        writeAtomic(path("settings.txt"), "maxusers=" + std::to_string(server.maxUsers()) + "\nvideo=" + (server.allowVideo() ? "1" : "0") + "\npassword=" + server.password() + "\n");
+        writeAtomic(path("settings.txt"), "maxusers=" + std::to_string(server.maxUsers()) + "\nvideo=" + (server.allowVideo() ? "1" : "0") + "\ntournament=" + (server.tournamentMode() ? "1" : "0") + "\npassword=" + server.password() + "\n");
         chmod(path("settings.txt").c_str(), 0600);
         writeAtomic(path("name.txt"), server.serverName() + "\n");
         std::string icon = server.icon();
