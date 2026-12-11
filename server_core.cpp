@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <thread>
 #ifndef _WIN32
 #include <csignal>
@@ -120,7 +121,11 @@ struct Client {
     bool hasUdp = false;
     bool wantsVideo = false;   // sent "VID 1": forward camera video to this client
     bool caster = false;       // a caster (marked by an admin; later also by a paid licence): may receive clean feeds
-    bool wantsFeed = false;    // a caster that sent "FEED 1": forward the clean feeds of the players to this client
+    bool wantsFeed = false;    // a caster that asked for clean feeds ("FEED 1" = all players, "FEEDSET <ids>" = only those players)
+    int selfShare = 0;         // guarded by mtx: this client says it is sharing its camera (bit 0) / screen (bit 1)
+    bool feedAll = false;      // guarded by mtx: "FEED 1" (all players) instead of a list
+    std::set<uint32_t> feedFrom;   // guarded by mtx: the players whose clean feed this caster gets ("FEEDSET")
+    Clock::time_point lastKeyReq{};   // guarded by mtx: when this client was last asked for a key frame (so nobody can make it flood)
     Clock::time_point joined = Clock::now();
     std::shared_ptr<tvccrypto::SecureStream> chan;   // the encrypted control connection
     Bucket audioB, videoB, miscB, ctlB;              // flood limits (see the constants at the top)
@@ -137,7 +142,7 @@ struct Client {
 };
 
 std::string presenceLine(const Client& c) {
-    int flags = (c.admin ? 1 : 0) | (c.caster ? 16 : 0) | (c.forceMuted ? 2 : 0) | ((c.selfState & 1) ? 4 : 0) | ((c.selfState & 2) ? 8 : 0);
+    int flags = (c.admin ? 1 : 0) | (c.caster ? 16 : 0) | (c.forceMuted ? 2 : 0) | ((c.selfState & 1) ? 4 : 0) | ((c.selfState & 2) ? 8 : 0) | (c.selfShare ? 32 : 0);
     return "P\t" + std::to_string(c.id) + "\t" + c.name + "\t" + c.userId + "\t" + c.avatar + "\t" + std::to_string(c.ping) +
            "\t" + std::to_string(flags);
 }
@@ -317,6 +322,14 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
 
     // Commands a connected user can send after joining (admin ones are checked here, not trusted from the client)
     void handleCommand(const std::shared_ptr<Client>& c, const std::string& line, uint32_t ipKey) {
+        if (line.rfind("SHARE ", 0) == 0) {   // "I am sharing my camera / screen": casters can see who has something to show
+            int v = std::atoi(line.c_str() + 6) & 3;
+            std::lock_guard<std::mutex> lock(mtx);
+            if (!clients.count(c->token) || c->selfShare == v) return;
+            c->selfShare = v;
+            broadcast(presenceLine(*c), 0);
+            return;
+        }
         if (line.rfind("ST ", 0) == 0) {
             int st = std::atoi(line.c_str() + 3) & 3;
             std::lock_guard<std::mutex> lock(mtx);
@@ -806,9 +819,49 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 std::lock_guard<std::mutex> lock(mtx);
                 if (clients.count(c->token)) c->wantsVideo = (line == "VID 1");
             }
-            if (line == "FEED 1" || line == "FEED 0") {   // only casters can ask for the clean feeds
+            if (line == "FEED 1" || line == "FEED 0") {   // only casters can ask for the clean feeds (of everybody)
                 std::lock_guard<std::mutex> lock(mtx);
-                if (clients.count(c->token)) c->wantsFeed = (line == "FEED 1") && c->caster;
+                if (clients.count(c->token)) {
+                    c->wantsFeed = (line == "FEED 1") && c->caster;
+                    c->feedAll = c->wantsFeed;
+                    c->feedFrom.clear();
+                }
+            }
+            if (line.rfind("KEY ", 0) == 0) {   // a caster whose feed stalled: ask that player's program for a full picture
+                const long id = std::strtol(line.c_str() + 4, nullptr, 10);
+                std::lock_guard<std::mutex> lock(mtx);
+                if (clients.count(c->token) && c->caster && tournament && id > 0) {
+                    const auto now = Clock::now();
+                    for (auto& kv : clients) {
+                        Client& t = *kv.second;
+                        if (t.id != static_cast<uint32_t>(id) || &t == c.get()) continue;
+                        if (now - t.lastKeyReq >= std::chrono::milliseconds(500)) { t.lastKeyReq = now; t.send("KEYREQ"); }
+                    }
+                }
+            }
+            if (line == "FEEDSET" || line.rfind("FEEDSET ", 0) == 0) {   // a caster: only the feeds of these players (at most 4). A new one is
+                // asked for a key frame at once, so the caster can start showing it without waiting for the next regular one.
+                std::set<uint32_t> want;
+                {
+                    std::istringstream in(line.size() > 8 ? line.substr(8) : std::string());
+                    long v;
+                    while (want.size() < 4 && (in >> v)) if (v > 0 && v < 0x7fffffff) want.insert(static_cast<uint32_t>(v));
+                }
+                std::lock_guard<std::mutex> lock(mtx);
+                if (clients.count(c->token) && c->caster) {
+                    const auto now = Clock::now();
+                    for (uint32_t id : want) {
+                        if (c->feedFrom.count(id)) continue;
+                        for (auto& kv : clients) {
+                            Client& t = *kv.second;
+                            if (t.id != id || &t == c.get()) continue;
+                            if (now - t.lastKeyReq >= std::chrono::milliseconds(500)) { t.lastKeyReq = now; t.send("KEYREQ"); }
+                        }
+                    }
+                    c->feedFrom = want;
+                    c->feedAll = false;
+                    c->wantsFeed = !want.empty();
+                }
             }
             handleCommand(c, line, peer.sin_addr.s_addr);
             if (line.rfind("RTT ", 0) == 0) {
@@ -948,7 +1001,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
                 for (auto& kv : clients) {
                     Client& o = *kv.second;
                     if (!o.hasUdp || &o == &c) continue;
-                    const bool asFeed = tournament && o.caster && o.wantsFeed && (feed || casterOnly);   // feeds only exist in tournament mode
+                    const bool asFeed = tournament && o.caster && o.wantsFeed && (o.feedAll || o.feedFrom.count(c.id)) && (feed || casterOnly);   // feeds only exist in tournament mode
                     const bool normal = !tournament && o.wantsVideo && !casterOnly;                      // and there normal video does not
                     if (!asFeed && !normal) continue;
                     sendto(udp, buf, n, 0, reinterpret_cast<const sockaddr*>(&o.udp), sizeof(o.udp));
