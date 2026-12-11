@@ -185,6 +185,23 @@ std::string fromHexString(const std::string& hex, size_t maxBytes) {
 constexpr int kMaxPicBytes = 3600;   // a 64x64 JPEG is about 2-3 kB; the hex form must fit one control message
 
 // A JPEG or PNG (checked by its first bytes); an empty string is allowed too (= no picture)
+// The name of the server: no control characters or tabs, at most 40 bytes (not cut in the middle of a character). Empty = no name.
+std::string cleanServerName(const std::string& in) {
+    std::string s;
+    for (unsigned char ch : in) {
+        if (ch < 0x20 || ch == 0x7F) continue;
+        s += static_cast<char>(ch);
+    }
+    size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' ');
+    s = a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    if (s.size() > 40) {
+        size_t cut = 40;
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+        s.resize(cut);
+    }
+    return s;
+}
+
 bool pictureBytesOk(const std::string& data) {
     if (data.empty()) return true;
     return data.size() >= 4 && ((static_cast<uint8_t>(data[0]) == 0xFF && static_cast<uint8_t>(data[1]) == 0xD8) ||
@@ -224,6 +241,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
     int maxUsers = RelayServer::kDefaultMaxUsers;   // guarded by mtx
     bool allowVideo = true;     // guarded by mtx; false = video packets are dropped
     std::string icon;           // guarded by mtx; the server icon (a small JPEG/PNG), empty = none
+    std::string serverName;     // guarded by mtx; the name every client shows for this server, empty = none
     std::string minClientVersion;   // guarded by mtx; clients older than this are refused
     std::function<void()> listsChanged;   // guarded by mtx (copied before calling)
     std::function<void()> settingsChanged;   // guarded by mtx (copied before calling)
@@ -337,7 +355,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
         // Everything below is for admins only
         bool isCmd = line.rfind("KICK ", 0) == 0 || line.rfind("BAN ", 0) == 0 || line.rfind("FMUTE ", 0) == 0 || line.rfind("LOCK ", 0) == 0 ||
                      line.rfind("MAXU ", 0) == 0 || line.rfind("JPW ", 0) == 0 || line == "SGET" || line == "SUPD" ||
-                     line == "ICON" || line.rfind("ICON ", 0) == 0 || line.rfind("VIDEO ", 0) == 0 || line.rfind("CASTER ", 0) == 0;
+                     line == "ICON" || line.rfind("ICON ", 0) == 0 || line == "SNAME" || line.rfind("SNAME ", 0) == 0 || line.rfind("VIDEO ", 0) == 0 || line.rfind("CASTER ", 0) == 0;
         if (!isCmd) return;
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -370,6 +388,18 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             sayAdmin(*c, c->name + (data.empty() ? " removed the server icon" : " changed the server icon"));
             fireSettingsChanged();
             c->send(std::string("O\t") + (data.empty() ? "The server icon was removed." : "The server icon was changed."));
+            return;
+        }
+        if (line == "SNAME" || line.rfind("SNAME ", 0) == 0) {   // the server name: "SNAME <name>", or "SNAME" to remove it
+            std::string nm = cleanServerName(line.size() > 6 ? line.substr(6) : std::string());
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                serverName = nm;
+                broadcast("SN\t" + nm, 0);
+            }
+            sayAdmin(*c, c->name + (nm.empty() ? " removed the server name" : " changed the server name to " + nm));
+            fireSettingsChanged();
+            c->send(std::string("O\t") + (nm.empty() ? "The server name was removed." : "The server name was changed."));
             return;
         }
         if (line.rfind("VIDEO ", 0) == 0) {   // allow / forbid video for everybody
@@ -719,6 +749,7 @@ struct RelayServer::Impl : std::enable_shared_from_this<RelayServer::Impl> {
             reply(std::string("S\t") + (locked ? "1" : "0"));
             if (!allowVideo) reply("VP\t0");   // (clients assume video is allowed until told otherwise)
             reply("SI\t" + tvccrypto::toHex(reinterpret_cast<const uint8_t*>(icon.data()), icon.size()));   // the server icon (may be empty)
+            reply("SN\t" + serverName);   // the server name (may be empty). Sent only now: you had to know the password to get here
             broadcast(presenceLine(*c), c->token);
             say(c->name + " joined (" + std::to_string(clients.size()) + " connected)");
         }
@@ -999,6 +1030,7 @@ bool RelayServer::start(uint16_t port, bool echo, std::string& error) {
     impl->maxUsers = maxUsers_;
     impl->allowVideo = allowVideo_;
     impl->icon = icon_;
+    impl->serverName = serverName_;
     {   // the permanent identity: the saved one, or a new one
         bool ok = false;
         tvccrypto::Bytes priv;
@@ -1253,6 +1285,21 @@ void RelayServer::setIcon(const std::string& jpeg) {
     std::lock_guard<std::mutex> lock(p_->mtx);
     p_->icon = data;
     p_->broadcast("SI\t" + tvccrypto::toHex(reinterpret_cast<const uint8_t*>(data.data()), data.size()), 0);
+}
+
+void RelayServer::setServerName(const std::string& name) {
+    std::string nm = cleanServerName(name);
+    serverName_ = nm;
+    if (!p_) return;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    p_->serverName = nm;
+    p_->broadcast("SN\t" + nm, 0);
+}
+
+std::string RelayServer::serverName() const {
+    if (!p_) return serverName_;
+    std::lock_guard<std::mutex> lock(p_->mtx);
+    return p_->serverName;
 }
 
 std::string RelayServer::icon() const {

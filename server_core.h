@@ -99,6 +99,11 @@ public:
     void setIcon(const std::string& jpeg);
     std::string icon() const;
 
+    // The server name: shown by every client that has joined (never before the password was accepted). Admins can change it
+    // from a client (the settings-changed notifier is called, then read it with serverName() to save it). At most 40 characters.
+    void setServerName(const std::string& name);
+    std::string serverName() const;
+
     // --- Settings an admin can change from the client (max users, join password, update the server) ---
     std::string password() const;   // the join password in use
     // Called (from a background thread) after an admin changed the max users or the join password, so the
@@ -139,7 +144,7 @@ private:
     std::shared_ptr<Impl> p_;
     std::function<void(const std::string&)> log_, auditLog_;
     std::function<void()> changed_;
-    std::string password_, adminPassword_, minVersion_, icon_;
+    std::string password_, adminPassword_, minVersion_, icon_, serverName_;
     std::vector<KeyEntry> admins_, bans_, casters_;
     std::function<void()> listsChanged_;
     std::function<void()> settingsChanged_;
